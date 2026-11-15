@@ -881,13 +881,18 @@ function handleDefaults() {
   });
 }
 
-// ---------- 帖子图片省流（declarativeNetRequest） ----------
+// ---------- 省流模式（declarativeNetRequest） ----------
 // 必须在网络层拦：CSS 隐藏只是不显示，图片照样下载，一点流量都省不下来。
-// 只拦推文正文图、视频封面、卡片图；头像在 /profile_images/ 下，不在规则里，不受影响。
+// 拦两类：
+//   1) 帖子图片 —— pbs.twimg.com 的 media / 三种视频封面 / card_img；头像在 /profile_images/ 下，不拦
+//   2) 视频正片 —— video.twimg.com 整个域（mp4 / m3u8 / 分段），这才是流量大头
+// 视频必须同时挂 media + xmlhttprequest + other 才拦得干净：X 用 MSE 播放，
+// 分段是 fetch/XHR 拉的，只写 media 拦不住。
 // 「配图时自动看图」也不受影响：content script 从 DOM 读的是 img 的 URL 字符串，
 // 真正去下载图片的是模型服务商（服务端），浏览器这边拦掉不影响生成。
 var IMG_BLOCK_RULE_ID = 910001;
-var IMG_BLOCK_REGEX = "^https://pbs\\.twimg\\.com/(media|amplify_video_thumb|ext_tw_video_thumb|tweet_video_thumb|card_img)/";
+var IMG_BLOCK_REGEX = "^https://(pbs\\.twimg\\.com/(media|amplify_video_thumb|ext_tw_video_thumb|tweet_video_thumb|card_img)/|video\\.twimg\\.com/)";
+var IMG_BLOCK_TYPES = ["image", "media", "xmlhttprequest", "other"];
 
 function applyImageBlock(on) {
   try {
@@ -897,7 +902,7 @@ function applyImageBlock(on) {
       id: IMG_BLOCK_RULE_ID,
       priority: 1,
       action: { type: "block" },
-      condition: { regexFilter: IMG_BLOCK_REGEX, resourceTypes: ["image"] }
+      condition: { regexFilter: IMG_BLOCK_REGEX, resourceTypes: IMG_BLOCK_TYPES }
     }] : [];
     dnr.updateDynamicRules({ removeRuleIds: [IMG_BLOCK_RULE_ID], addRules: addRules });
   } catch (e) {}

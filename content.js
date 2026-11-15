@@ -2931,7 +2931,7 @@
       attrs: {
         role: "switch",
         "aria-checked": blockImgOn() ? "true" : "false",
-        title: "省流模式：开 = 不加载帖子图片和视频封面（头像照常显示，看图生成不受影响）；关 = 正常加载"
+        title: "省流模式：开 = 不加载帖子图片和视频（头像照常显示，看图生成不受影响）；关 = 正常加载"
       },
       on: { click: function () { toggleBlockImages(); } }
     });
@@ -4209,7 +4209,7 @@
     );
   }
 
-  // ---------- 省流开关：不加载帖子图片（悬浮窗头部按钮，与弹窗设置同一字段） ----------
+  // ---------- 省流开关：不加载帖子图片和视频（悬浮窗头部按钮，与弹窗设置同一字段） ----------
   var imgBtnEl = null;
 
   function blockImgOn() { return CFG.blockPostImages === true; }
@@ -4230,8 +4230,8 @@
     saveCfgField("blockPostImages", next);
     syncBlockImgUI();
     toast(
-      next ? "省流已开启：不再加载帖子图片与视频封面（头像和看图生成不受影响）"
-        : "省流已关闭：恢复加载帖子图片",
+      next ? "省流已开启：不再加载帖子图片和视频（头像和看图生成不受影响）"
+        : "省流已关闭：恢复加载帖子图片和视频",
       "ok", 3000
     );
   }

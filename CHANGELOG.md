@@ -4,6 +4,32 @@
 
 ---
 
+## 2.25.0
+
+### 省流模式扩到视频
+
+2.24.0 只拦了帖子图片和视频封面，`video.twimg.com` 的视频正片没动 —— 那才是流量大头。
+本版把视频一起拦了，仍然是同一个开关，不新增配置项。
+
+`regexFilter` 增加 `video.twimg.com/` 整个域；`resourceTypes` 从 `["image"]`
+扩到 `["image", "media", "xmlhttprequest", "other"]`：
+
+- `media`：`<video>` 直接加载的 mp4
+- `xmlhttprequest`：X 用 MSE 播放，分段是 fetch/XHR 拉的，**只写 `media` 拦不住**
+- `other`：兜住剩下的资源类型
+
+域名限死在 `pbs.twimg.com` 的四个图片路径和 `video.twimg.com`，所以头像、
+`x.com` 的 GraphQL、`abs.twimg.com` 的静态资源、模型接口都不受影响。
+
+**代价说清楚**：开关打开后视频完全放不出来，点了也是黑屏/转圈。默认仍然是关，
+想省流量再打开；要放视频先关掉开关（对新请求立即生效，不用刷新页面）。
+
+沙箱验证 24 项断言全过：新增 4 个视频 URL 命中样本（mp4 / m3u8 / amplify / tweet_video）、
+4 个放行样本（头像 / GraphQL / abs.twimg 静态资源 / 模型接口）、resourceTypes 覆盖检查。
+真实省流幅度仍未实测，需重载后在 DevTools → Network 里看。
+
+---
+
 ## 2.24.0
 
 ### 省流模式：不加载帖子图片（悬浮窗一键开关）
