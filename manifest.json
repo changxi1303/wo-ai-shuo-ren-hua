@@ -1,9 +1,9 @@
 {
   "manifest_version": 3,
   "name": "我爱说人话",
-  "version": "2.25.0",
-  "description": "AI 回复候选 + 草稿箱复制/填入/备注 + 踩雷硬过滤 + 看图与评论区上下文 + 回复后自动点赞 + 互动追踪与诊断 + 未回关高亮 + 关注计数与防撞限 + 回关追踪 + 界面汉化",
-  "permissions": ["storage", "clipboardWrite", "declarativeNetRequest"],
+  "version": "2.26.23",
+  "description": "AI 回复候选 + 草稿箱复制/填入/备注 + 踩雷硬过滤 + 看图与评论区上下文 + 回复后自动点赞 + 互动追踪与诊断 + 未回关高亮 + 关注计数与防撞限 + 回关追踪 + 串贴与定时发布 + 每小时曝光 + 界面汉化",
+  "permissions": ["storage", "clipboardWrite", "declarativeNetRequest", "alarms"],
   "host_permissions": [
     "https://x.com/*",
     "https://twitter.com/*",
@@ -23,7 +23,7 @@
     },
     {
       "matches": ["https://x.com/*", "https://twitter.com/*"],
-      "js": ["defaults.js", "follow-stats.js", "content.js"],
+      "js": ["defaults.js", "follow-stats.js", "content.js", "compose-schedule.js"],
       "css": ["content.css"],
       "run_at": "document_idle"
     }

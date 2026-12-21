@@ -99,7 +99,7 @@
   <div class="row">
     <label for="baseUrl">Base URL（OpenAI 兼容）</label>
     <input type="text" id="baseUrl" placeholder="https://dashscope.aliyuncs.com/compatible-mode/v1" spellcheck="false">
-    <div class="hint">改成其他服务商时，保存会自动申请该域名的访问权限，否则请求会被 CORS 拦截。</div>
+    <div class="hint">改成其他服务商时，保存会自动申请该域名的访问权限，否则请求会被浏览器拦掉。<b>模型名也要一起换</b> —— 各家的模型 id 不一样（DeepSeek 官方是 deepseek-chat / deepseek-reasoner），只改这一栏会 404。</div>
   </div>
   <div class="row">
     <label for="model">模型</label>
@@ -241,8 +241,11 @@
     <label class="tg"><input type="checkbox" id="followShowBadge"><span>关注计数角标</span></label>
     <label class="tg"><input type="checkbox" id="disableThinking"><span>关闭思考模式</span></label>
     <label class="tg"><input type="checkbox" id="useVision"><span>配图时自动看图</span></label>
+    <label class="tg"><input type="checkbox" id="showComposerTools"><span>发帖框里的串贴/排期按钮</span></label>
+    <label class="tg"><input type="checkbox" id="viewsBadge"><span>每小时曝光徽章</span></label>
+    <label class="tg"><input type="checkbox" id="viewsMineOnly"><span>曝光徽章只标自己的帖子</span></label>
   </div>
-  <div class="hint" style="margin-top:8px">「进帖自动生成」会在你每打开一条帖子时静默消耗一次 API 额度，按需开启。<br>「省流」用 declarativeNetRequest 在<b>网络层</b>拦掉推文图片<b>和视频</b>（`video.twimg.com` 整个域，含 MSE 分段请求）；头像和 X 自己的 API 不拦。CSS 隐藏省不了流量，图片照样会下载，所以必须拦请求。切换后对新请求立刻生效，已经加载的不会消失；滚动时新图、新视频就不下来了。代价是视频完全放不出来。「配图时自动看图」不受影响，那是模型服务商在服务端抓的图。悬浮球面板头部也有同一个开关。<br>「关注追踪」记录你自己的关注/取关与回关情况，用来防撞限、算冷却、列未回关名单。它还需要在面板「关注」页同意一次数据说明才会真正开始读 —— 未同意前一个关注类响应都不读。只记录不代操作，不会替你关注或取关任何人。<br>「关闭思考模式」对 qwen3.x 系列效果极大：实测延迟从 7-50 秒降到 1-2 秒、token 省约 75%。不支持该参数的服务商（如 glm）会自动回退重试，不影响使用。</div>
+  <div class="hint" style="margin-top:8px">「进帖自动生成」会在你每打开一条帖子时静默消耗一次 API 额度，按需开启。<br>「省流」用 declarativeNetRequest 在<b>网络层</b>拦掉推文图片<b>和视频</b>（`video.twimg.com` 整个域，含 MSE 分段请求）；头像和 X 自己的 API 不拦。CSS 隐藏省不了流量，图片照样会下载，所以必须拦请求。切换后对新请求立刻生效，已经加载的不会消失；滚动时新图、新视频就不下来了。代价是视频完全放不出来。「配图时自动看图」不受影响，那是模型服务商在服务端抓的图。悬浮球面板头部也有同一个开关。<br>「关注追踪」记录你自己的关注/取关与回关情况，用来防撞限、算冷却、列未回关名单。它还需要在面板「关注」页同意一次数据说明才会真正开始读 —— 未同意前一个关注类响应都不读。只记录不代操作，不会替你关注或取关任何人。<br>「关闭思考模式」对 qwen3.x 系列效果极大：实测延迟从 7-50 秒降到 1-2 秒、token 省约 75%。不支持该参数的服务商（如 glm）会自动回退重试，不影响使用。<br>「发帖框里的串贴/排期按钮」会在 X 发帖框的工具条上（图片/投票/表情那一排）加一个时钟图标，尺寸是量 X 原生按钮的实际宽高套上去的，所以看起来就是那排图标里的一员。点开是仿 X 自己风格的弹窗：一次写多条、可上下移动，会把发帖框里已经写好的内容读进来当第一条。<b>排期不是插件自己发</b> —— 插件算好时间后自动填进 X 原生的「安排表」弹窗，你再点 X 自己的「安排表」发布，到点由 X 官方服务器发出，<b>电脑关机也照发</b>。「随机顺延」是这么算的：下一条时间 = max(现在, X 排期表里最后一条的时间) + 随机(区间)分钟，所以连排几条会自动一条条往后错开，每条间隔还都不一样。全程本地完成，不经过任何第三方服务器，也没有次数限制。回复框里不显示这个按钮（回复是即时的，排期没意义）。<br>「每小时曝光徽章」在每条推文的<b>右上角</b>（Grok / 更多 按钮那一格）显示流速勋章，例如 🌱 850/h、🚀 3.2K/h、🔥 12K/h。三档：1000/h 以下绿底 🌱，1000 以上黄底 🚀，10000 以上红底 🔥。数字是<b>浏览量 ÷ 发布至今小时数</b>，分母下限 1 分钟；悬停能看到总浏览量、发布时间，以及「你在场期间」的实时增速。外观、位置、配色和数字口径都与 BlueV 的流速勋章一致，两个插件同时开也不会错位。数据全部来自 X 自己已经发出的接口响应，插件不额外发请求，也不碰任何凭据。</div>
 </section>
 
 <section>

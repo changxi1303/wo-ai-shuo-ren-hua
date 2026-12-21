@@ -31,7 +31,11 @@ function classify(status, data, text) {
     return { code: "content_filter", error: "该推文被模型内容安全策略拦截，换一条或换个模型" };
   }
   if (status === 401 || status === 403) return { code: "auth", error: "API Key 无效或无权访问 (HTTP " + status + ")" };
-  if (status === 404) return { code: "not_found", error: "接口或模型不存在，检查 Base URL 和模型名 (HTTP 404)" };
+  if (status === 404) return { code: "not_found", error: "接口或模型不存在 (HTTP 404)。换服务商后模型名通常也要跟着换（DeepSeek 官方是 deepseek-chat / deepseek-reasoner），Base URL 末尾带不带 /v1 也各家不同" };
+  // DeepSeek 对未知模型返回 400 Model Not Exist，不是 404，单独认一下
+  if (/model.{0,16}(not\s*exist|not\s*found|does\s*not\s*exist)|invalid\s*model/i.test(msg)) {
+    return { code: "not_found", error: "模型名无效：" + msg + "。换服务商后模型名通常也要跟着换（DeepSeek 官方是 deepseek-chat / deepseek-reasoner）" };
+  }
   if (status === 429) return { code: "rate_limit", error: "触发限流或额度不足 (HTTP 429)" };
   if (status >= 500) return { code: "server", error: "服务商端错误 (HTTP " + status + ")" };
   if (status !== 200) return { code: "http", error: msg || ("请求失败 HTTP " + status) };
@@ -350,6 +354,14 @@ var BAN_STRUCT = /不是[^。！？!?\n]{1,16}(而是|，是|,是|是)/;
 var BAN_COMPARE = /比(?!如|方|喻|赛|分|例|率|重|较|值|照)|不如|比不上|胜过|强过|优于|秒杀|吊打|碾压|完胜/;
 // 引流话术：回复里不该出现「戳我」这类引导动作。
 var BAN_CTA = /(戳我|戳这里|戳链接|私我|私信我|滴滴我)/;
+// 抬杠：用户要求「千万别抬杠，只管认同对方观点」。这里只收无歧义的反对说法。
+// 「这逻辑」不能裸禁 —— 「这逻辑没毛病」是在赞同，禁了会误杀。
+// 要出处是抬杠的另一个高频变体：「你从哪扒的」「给个出处我就信」。
+// 只收明确要出处/要来源的说法；「给个链接我也去看看」这种是真想要，放行。
+var BAN_CONTRA = /(我不太认同|我不认同|不太认同|不认同|不赞同|不敢苟同|说不通|站不住|不太合理|从哪扒|有零有整|你从哪|给个出处|要个出处|出处在哪|出处呢|哪来的数|数据哪来)/;
+// 阴阳/反讽：用户要求「像个朋友」，讽刺挖苦不算。只收明显反讽的固定说法。
+// 「笑死」「绝了」这类现在就是普通口语，不收。
+var BAN_SNARK = /(真看得起|真有你的|你开心就好|你可真(行|会|敢|能|厉害)|难为你了|也是难为|呵呵)/;
 var LEN_MAX = 70;
 
 // 以下四条是 v2.17 新增，全部在 460 条「真实帖子 × 真实模型产出 × LLM 逐条判定」的
@@ -391,7 +403,7 @@ function parseCustomBan(raw) {
   return out;
 }
 
-function auditItem(s, customBan) {
+function auditItem(s, customBan, style) {
   var hits = [];
   // 非字符串一律当空处理。这里抛异常的话会一路冒到 runChat 的 reject，
   // 用户看到的是「生成失败」而不是候选 —— 一个脏元素毁掉整次生成不值得。
@@ -407,6 +419,14 @@ function auditItem(s, customBan) {
   var lg = s.match(BAN_LEDGER);
   if (lg) hits.push("算账式点评(" + lg[0] + ")");
   if (BAN_STRUCT.test(s)) hits.push("不是A而是B");
+  var ct = s.match(BAN_CONTRA);
+  if (ct) hits.push("抬杠(" + ct[0] + ")");
+  var sn = s.match(BAN_SNARK);
+  if (sn) hits.push("阴阳(" + sn[0] + ")");
+  // 问句硬拦：反问是用户最反感的抬杠形态。唯一例外是「提问引导」风格，
+  // 它本来就要求用一个问题收尾。中文反问常常不带问号（这不坑人吗 / 你说呢），
+  // 所以句末的「吗」单独判一次。
+  if (style !== "ask" && (/[？?]/.test(s) || /吗(?=$|[，。！,.!\s])/.test(s))) hits.push("反问/问句");
   var n = Array.from(s).length;
   if (n > LEN_MAX) hits.push("超长" + n + "字");
   // 「你应该/别再」放在句中也是说教，不限句首。
@@ -433,11 +453,15 @@ function auditItem(s, customBan) {
   return hits;
 }
 
-// 「超长」只是长度问题，不算禁用词；其余命中都是硬违规。
-function isSoftHit(h) { return /^超长/.test(h); }
+// 「超长」只是长度问题，不算禁用词；「反问/问句」也是软规则：
+// 有条目干净时优先丢它，但全批都是问句时照常交付 —— 宁可给你几条问句，
+// 也不能因为问号把整次生成废掉（三条候选全带问号的概率不低，实测会直接报
+// 「全部触发禁用规则」，用户看到的就是「生成不了」）。
+// 抬杠、阴阳、禁语、禁符号这些仍然是硬违规，永远不交付。
+function isSoftHit(h) { return /^(超长|反问\/问句)/.test(h); }
 
-function hasHardHit(s, customBan) {
-  var hits = auditItem(s, customBan);
+function hasHardHit(s, customBan, style) {
+  var hits = auditItem(s, customBan, style);
   for (var i = 0; i < hits.length; i++) if (!isSoftHit(hits[i])) return true;
   return false;
 }
@@ -445,8 +469,8 @@ function hasHardHit(s, customBan) {
 // 干净的优先；只超长的放行并带原因；硬违规一律不交付。
 // 全部踩雷时返回空列表，由 shapeResult 转成明确报错 ——
 // 旧行为是「按违规数排序返回最轻的」，那正是禁用词仍会出现在草稿里的原因。
-function hardFilter(items, customBan) {
-  var audited = items.map(function (t) { return { text: t, hits: auditItem(t, customBan) }; });
+function hardFilter(items, customBan, style) {
+  var audited = items.map(function (t) { return { text: t, hits: auditItem(t, customBan, style) }; });
   var detail = function (list) {
     return list.map(function (a) { return a.text + " ← " + a.hits.join("、"); });
   };
@@ -642,7 +666,7 @@ function shapeResult(res, req, refining) {
   if (!items.length) {
     return { ok: false, code: "parse", error: "模型返回内容无法解析成候选", raw: String(content).slice(0, 400) };
   }
-  var f = req.cfgHardFilter === false ? { items: items, dropped: 0, droppedDetail: [], allBad: false } : hardFilter(items, req.cfgCustomBan);
+  var f = req.cfgHardFilter === false ? { items: items, dropped: 0, droppedDetail: [], allBad: false } : hardFilter(items, req.cfgCustomBan, req.cfgStyle);
   if (!f.items.length) {
     var why = (f.warnings && f.warnings[0]) || "触发禁用规则";
     return {
@@ -785,6 +809,7 @@ function runChat(cfg, msg, refining) {
   if (req.error) return Promise.resolve(req.error);
   req.cfgHardFilter = cfg.hardFilter;
   req.cfgCustomBan = parseCustomBan(cfg.customBanWords);
+  req.cfgStyle = cfg.replyStyle;
   return chatRequest(req.base, cfg.apiKey, req.body).then(function (res) {
     return shapeResult(res, req, refining);
   }).then(function (out) {
@@ -799,6 +824,7 @@ function runChatStream(cfg, msg, refining, onPartial) {
   if (req.error) return Promise.resolve(req.error);
   req.cfgHardFilter = cfg.hardFilter;
   req.cfgCustomBan = parseCustomBan(cfg.customBanWords);
+  req.cfgStyle = cfg.replyStyle;
 
   var lastPush = 0, lastCount = 0;
   var push = function (full) {
@@ -808,7 +834,7 @@ function runChatStream(cfg, msg, refining, onPartial) {
     // 流式面板上的候选带「可先复制」按钮，必须和最终交付走同一套过滤，
     // 否则用户能从实时列表里复制到踩雷的句子（禁用词漏出的主要路径之一）。
     if (req.cfgHardFilter !== false) {
-      items = items.filter(function (t) { return !hasHardHit(t, req.cfgCustomBan); });
+      items = items.filter(function (t) { return !hasHardHit(t, req.cfgCustomBan, req.cfgStyle); });
     }
     if (items.length <= lastCount) return;      // 没有新的完整候选就不推
     lastCount = items.length;
@@ -931,6 +957,97 @@ chrome.storage.onChanged.addListener(function (ch, area) {
   if ("blockPostImages" in ch[key].newValue) applyImageBlock(!!ch[key].newValue.blockPostImages);
 });
 
+// ---------- 定时发布（chrome.alarms） ----------
+// 为什么不能用 setTimeout：MV3 的 service worker 随时会被回收，几十秒就没了，
+// 定时器活不到用户设的那个时间点。chrome.alarms 是浏览器级的，重启也在。
+//
+// 分工：background 只负责「到点了」这件事，真正发帖要在 X 页面的 DOM 上做
+// （走的是 X 网页版自己的串贴编辑框），所以到点后把任务转给一个 x.com 标签页。
+// 一个都没有就新开一个，轮询 ping 等 content script 就绪再转。
+var SCHED_PREFIX = "xrh:sched:";
+var SCHED_KEY_BG = "xrh_sched";
+
+function findXTab(cb) {
+  try {
+    chrome.tabs.query({ url: ["https://x.com/*", "https://twitter.com/*"] }, function (tabs) {
+      void chrome.runtime.lastError;
+      cb(tabs && tabs.length ? tabs[0] : null);
+    });
+  } catch (e) { cb(null); }
+}
+
+// 轮询等 content script 就绪。它在 loadAll + 读串贴草稿完成后才会对 ping 回 ok，
+// 在那之前发过去的任务会因为读不到队列而被丢掉。
+function waitTabReady(tabId, cb) {
+  var tries = 0;
+  var timer = setInterval(function () {
+    tries++;
+    if (tries > 60) { clearInterval(timer); return cb(false); }   // 30 秒还没就绪就放弃
+    try {
+      chrome.tabs.sendMessage(tabId, { type: "xrh:ping" }, function (r) {
+        if (chrome.runtime.lastError) { void chrome.runtime.lastError; return; }
+        if (r && r.ok) { clearInterval(timer); cb(true); }
+      });
+    } catch (e) { clearInterval(timer); cb(false); }
+  }, 500);
+}
+
+function fireScheduled(id) {
+  var deliver = function (tabId) {
+    try {
+      chrome.tabs.sendMessage(tabId, { type: "xrh:schedFire", id: id }, function () {
+        void chrome.runtime.lastError;
+      });
+    } catch (e) {}
+  };
+  findXTab(function (tab) {
+    if (tab && tab.id != null) {
+      // 已经开着的标签页也可能是刚加载完还没就绪，同样先 ping 一次
+      waitTabReady(tab.id, function (ok) { if (ok) deliver(tab.id); });
+      return;
+    }
+    try {
+      chrome.tabs.create({ url: "https://x.com/home", active: false }, function (t) {
+        if (!t || t.id == null) return;
+        waitTabReady(t.id, function (ok) { if (ok) deliver(t.id); });
+      });
+    } catch (e) {}
+  });
+}
+
+chrome.alarms.onAlarm.addListener(function (a) {
+  if (!a || !a.name || a.name.indexOf(SCHED_PREFIX) !== 0) return;
+  fireScheduled(a.name.slice(SCHED_PREFIX.length));
+});
+
+function setAlarm(id, at) {
+  try {
+    // 一次性 alarm 没有 30 秒最小周期的限制，但过近会被立刻触发，留 5 秒余量
+    chrome.alarms.create(SCHED_PREFIX + id, { when: Math.max(Number(at), Date.now() + 5000) });
+    return true;
+  } catch (e) { return false; }
+}
+
+function clearAlarm(id) {
+  try { chrome.alarms.clear(SCHED_PREFIX + id); } catch (e) {}
+}
+
+// alarm 由 Chrome 持久化，但扩展重载/更新会清空。每次启动都按存储里的队列对一遍账，
+// 漏登记的补上，已经过点的交给 content script 的 catchUpSched 去补发。
+function reconcileAlarms() {
+  try {
+    chrome.storage.local.get([SCHED_KEY_BG], function (r) {
+      var list = (r && Array.isArray(r[SCHED_KEY_BG])) ? r[SCHED_KEY_BG] : [];
+      list.forEach(function (t) {
+        if (t && t.id && Number(t.at) > Date.now()) setAlarm(t.id, t.at);
+      });
+    });
+  } catch (e) {}
+}
+chrome.runtime.onInstalled.addListener(reconcileAlarms);
+chrome.runtime.onStartup.addListener(reconcileAlarms);
+reconcileAlarms();
+
 // ---------- 路由 ----------
 chrome.runtime.onMessage.addListener(function (msg, sender, sendResponse) {
   if (!msg || typeof msg.type !== "string" || msg.type.indexOf("xrh:") !== 0) return;
@@ -941,6 +1058,17 @@ chrome.runtime.onMessage.addListener(function (msg, sender, sendResponse) {
     case "xrh:models":  p = handleModels(msg); break;
     case "xrh:warm":    p = Promise.resolve({ ok: true, version: chrome.runtime.getManifest().version }); break;
     case "xrh:defaults": p = handleDefaults(); break;
+    case "xrh:schedAdd":
+      p = Promise.resolve(
+        msg.id && Number(msg.at) > Date.now()
+          ? { ok: setAlarm(String(msg.id), Number(msg.at)), at: Number(msg.at) }
+          : { ok: false, error: "定时时间必须是将来" }
+      );
+      break;
+    case "xrh:schedDel":
+      clearAlarm(String(msg.id || ""));
+      p = Promise.resolve({ ok: true });
+      break;
     default: p = Promise.resolve({ ok: false, error: "未知消息类型 " + msg.type });
   }
   p.then(sendResponse, function (e) { sendResponse({ ok: false, error: (e && e.message) || String(e) }); });

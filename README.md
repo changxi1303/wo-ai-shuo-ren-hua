@@ -62,10 +62,12 @@ git clone https://github.com/changxi1303/wo-ai-shuo-ren-hua.git
 
 支持任何 OpenAI 兼容的 `chat/completions` 接口。默认对接阿里百炼（DashScope）。
 
+换用 DeepSeek 官方：Base URL 填 `https://api.deepseek.com`，模型在下拉框「DeepSeek 官方」分组里选 `deepseek-chat`（推理模型是 `deepseek-reasoner`）。**别沿用 `deepseek-v4.1-flash`** —— 那是百炼上的模型 id，DeepSeek 官方不认。
+
 | 配置项 | 说明 |
 | --- | --- |
 | API Key | 明文存在浏览器 `chrome.storage.local`，只通过扩展后台发往你填的服务商 |
-| Base URL | 必须是 `https`。换成其他服务商时保存会自动申请该域名权限，否则请求会被 CORS 拦 |
+| Base URL | 必须是 `https`。换成其他服务商时保存会申请该域名权限（浏览器弹一次授权框；拒绝则请求被拦，状态栏会明说）。**模型名也要一起换** —— 各家模型 id 不一样，只改这一栏会 404 |
 | 模型 | 下拉分组并标注实测数据；也可选「自定义…」手填。点「测试连接」后会把账号可用模型合并进下拉 |
 | 看图模型 | 帖子带配图时自动切换。默认 `qwen3.5-omni-flash`（实测 507ms） |
 | 配图清晰度 | `small`≈600px/401 token（默认）· `medium`≈1200px/1480 token。图片 token 与分辨率成正比 |

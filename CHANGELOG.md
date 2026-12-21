@@ -4,6 +4,672 @@
 
 ---
 
+## 2.26.0
+
+### 串贴、定时发布、每小时曝光
+
+三个新能力，全部本地跑，不接任何第三方服务器，也没有次数限制。
+
+**串贴（面板新增「串贴」页）**
+
+一次写好多条，逐条填入 X 网页版自己的串贴编辑框（填第一条 → 点「+」加下一条 →
+最后一次性发送）。支持加条、删条、上下移动，草稿边打边存（debounce 400ms），刷新不丢。
+
+*为什么走 X 原生编辑框，而不是自己拼 GraphQL：*
+
+- 不用拿 CSRF token，也不用维护 `queryId` —— X 每隔几周就换一次，自己拼的请求随时会失效
+- 发出去的就是网页客户端的帖子，服务端看不出第三方客户端痕迹
+- 一次点发送整串一起出去，顺序和父子关系由 X 自己保证，不用自己认新帖 ID、不用处理中途失败
+
+代价是依赖 DOM：`tweetTextarea_N` / `addButton` / `tweetButton` 的 testid 变了就得跟着改。
+所以每一步都先确认元素在不在，拿不到就停下来说清楚卡在第几条，**绝不盲发半串**。
+
+**定时发布（随机延迟）**
+
+设一个分钟区间（默认 30–45），在区间里随机取一个时间点发。用 `chrome.alarms` 落在
+background，所以关掉面板、重启浏览器都还在；为此 manifest 新增 `alarms` 权限。
+
+间隔的存量迁移走 `X.migrateSchedPrefs`：只把「恰好等于旧默认」（下限 30、上限 90，或只存了
+上限 90）的配置改成 30–45，并在加载时回写一次；用户自己调过的（20–90、30–120）一律不动。
+这里必须单独做迁移，不能只改 `defaults.js` —— 串贴模块是直接读 `chrome.storage.local` 的，
+存量里的 90 会一直盖住新默认值。
+
+到点时 background 不能自己发帖（没有 DOM），所以找一个 x.com 标签页把任务转过去；
+一个都没有就新开一个，轮询 ping 等 content script 就绪。ping 只在 `loadAll` 和
+串贴队列都读完之后才回 ok，避免任务在配置加载好之前就跑起来。
+
+浏览器关着的时候错过了时间点：Chrome 会在启动后补触发 alarm，但那时 content script
+可能还没就绪。所以每次加载完都对一遍账（`catchUpSched`）—— 过点的补发，
+没到点的重新登记一次 alarm（幂等，防 alarm 在扩展重载时丢失）。
+一次只补发一串，其余顺延，免得同时开好几个发帖框互相抢 DOM。
+
+随机取点用的是已有的 `humanMs`（偏态 + 小概率长停顿），不是均匀随机 ——
+和自动点赞那边同一个理由：完全均匀的间隔在时间序列上太规整。
+
+**每小时曝光（流速勋章）**
+
+外观、位置、配色、图标、数字口径**逐项对齐 BlueV v0.15.82 的 `.bluev-velocity-badge`**，
+为的是两个插件并排开时长得一样、落在同一格，不会因为装了两个而错位或各显示一个数。
+
+- 位置：推文**右上角** Grok / 更多 按钮那一格，排在 Grok 前面
+- 三档：`>=10000/h` 🔥 红字 `#c52d2d` / 浅红底 `#fff0f0`；`>=1000/h` 🚀 棕字 `#9a5a00` /
+  浅黄底 `#fff7e8`；其余 🌱 绿字 `#24733a` / 浅绿底 `#effaf1`
+- 字体：`700 16px/1.1 ui-monospace,SFMono-Regular,Consolas,monospace`，`letter-spacing:-.02em`
+- 尺寸：`height:23px`、`padding:0 6px`、`border-radius:6px`
+- 文案：`{emoji} {formatVelocity(v)}/h`，`formatVelocity` 的 M/K 进位和小数位数也照搬
+- 流速：`views ÷ ageHours`，`ageHours` 下限 **1 分钟**（BlueV 用的就是 `1/60`）
+
+*下限为什么不能自己改成 10 分钟*：最初我按「刚发出来分母太小会虚高」设了 10 分钟兜底，
+但那样同一条帖子两个插件会算出不同的数字。既然目标是对齐，口径就得一字不差，
+所以 `viewsMinAgeMin` 这个配置项直接删了，改成写死的 `VEL_FLOOR_MS = 60000`。
+
+锚点查找 `findBadgePlacement` 也照搬 BlueV 的三级兜底：
+① Grok 和「更多」的共同直接父格（要求两者不在同一格，避免落到底部互动栏）
+→ ② 只有「更多」时挂在它所在那一格左侧（转推、部分账号/地区没有 Grok 按钮）
+→ ③ 连「更多」都认不出时挂昵称行末尾，打 `data-fallback` 标记等补挂。
+底部那排「回复/转推/点赞/收藏/分享」也是 `role=group`，靠 `isEngagementControl` 排除，
+否则徽章会掉到推文底部。引用帖里的 User-Name 和更多按钮靠 `belongsToTweetCell` 排除。
+
+数据到了但锚点还没渲染出来时按 0.6s/2s/5s 各重试一次（`scheduleVelRetry`）。
+重试次数记在 article 的 dataset 上而不是闭包里 —— React 复用节点时次数跟着节点走，
+不会无限重试。
+
+数据来源和互动记账完全同一条路子：`intercept.js` 被动观察 X 自己发出的 GraphQL 响应，
+把 `views.count` / `ext_views.count` 和 `created_at` 摘出来 postMessage 过去。
+**不发任何额外请求，不读不存不转发任何凭据。** intercept.js 的版本号从 1 升到 2，
+否则已注入的旧版会因为 `__xrhVersion >= VERSION` 直接 return，新代码要等页面刷新才生效。
+`count` 可能是数字也可能是数字字符串，`pickCount` 两种都收，并且区分「没有这个字段」
+和「值是 0」—— 刚发的帖子 X 会返回 `count:"0"`，那是真实值，当成缺失丢掉就算不出起点了。
+
+title 里除了 BlueV 那句「流速勋章：发布以来平均浏览流速 N/小时」，另外附了总浏览量、
+发布时间，以及一个 live 速率（`v - v0` ÷ 我看到它至今的小时数，只反映在场期间的增速，
+新帖比 velocity 准）。**live 只进 title，不上徽章** —— 上了两个插件的数字就对不上了。
+
+X 有时不给 `created_at`，这时算不出流速，徽章不显示（宁可不显示也不显示错的），
+并挂一次重试等后续响应补上。
+
+*两处防抖，都是被虚拟列表逼出来的：*
+
+- 浏览量没变就不写 storage。时间线来回滚会反复推同一批推文，每条都落盘会把写入打爆
+- 同一条距上次记录不足 `viewsRefreshMin`（默认 5）分钟的不刷新
+
+*存储*：每账号最多记 `viewsMax`（400）条，超出按最久没更新淘汰。配额满时的兜底
+清理链也加了一环 —— **先丢曝光采样，再淘汰互动对象**。顺序有讲究：views 是可再生的
+速率样本，下次刷到又会记上；handles 是长期积累的互动账本，丢了就真没了。
+
+**修的一个既有隐患**
+
+`ingestApiTweets` 每收到一批 X 的响应就会调 `renderPanel()`，滚动时间线时非常频繁。
+草稿箱页没有活的输入框所以无所谓，但串贴页有 —— 用户打一半字，DOM 被重建，
+焦点和光标位置一起没了。加了 `threadTyping` 守卫：焦点在串贴输入框里时跳过重建，
+结构性变更（加/删/移动/发完清空）显式传 `force=true` 绕过。
+
+**设置项**（popup「行为与界面」新增三个开关）
+
+`viewsBadge`（默认开）、`viewsMineOnly`（默认关，开了只标自己的帖子）、
+`threadRandom`（默认开）。延迟区间在串贴页里直接改，改完即存。
+
+**未实测的部分**：三个功能都只过了静态检查和逻辑走查，还没在真实 X 页面上跑过。
+串贴的 DOM 选择器（`addButton` 尤其）需要重载扩展后实发一串验证；
+曝光徽章需要刷一会儿时间线、等 intercept 攒到带 views 的响应才会出现。
+
+---
+
+## 2.26.23
+
+### 关注计数改成 15 分钟滑动窗口（每关注一个占一个名额，15 分钟后释放）
+
+用户说明：X 的名额是按时间段算的 —— 每成功关注 1 个占 1 个名额、15 分钟后该名额自动释放，
+同时最多 15 个。之前「满额后歇才算新一轮 / 24 小时重算」的思路不对。
+
+- `compute()`：`currentBatch = countSince(events, "follow", now, 15min)` —— 最近 15 分钟窗口内的
+  成功关注数（滚动窗口，旧的自然滑出）
+- `episodes()` 恢复按 15 分钟间隔重置 `batch`（给撞限分析用）
+- `phase()` 依然封顶：窗口内 20 个显示 `15/15` full
+- 文案改成「最近 15 分钟已关注 n/15」「每个名额 15 分钟后自动释放」
+- 悬浮球计数 `n/15` 会随着名额释放逐个往下掉；撞限冷却时仍是倒计时（2.26.22 的）
+
+验证 10 项断言：窗口内 10 个 → 10；滑出 15 分钟 → 0；新旧混合只算窗口内；
+连关 20 封顶 15；模拟时间流逝窗口滑动；撞限冷却。旧 followstats 测试全过。
+
+---
+
+## 2.26.22
+
+### 关注计数规则修正 + 悬浮球圆圈显示冷却倒计时
+
+**计数超过 15**：`phase()` 里 `done = stats.currentBatch` 没封顶，连关 20 个会显示 `20/15`。
+→ `done = Math.min(currentBatch, size)`，最多显示 `15/15`（内部原始值仍保留）。
+
+**自动清零**：原来 `episodes()` 只要两次成功关注间隔 ≥15 分钟就 `batch = 0`，
+关注到一半去干别的、回来数字就变 0。改为只有两种情况才开新一轮：
+- 本轮已满额（≥15）且歇满 15 分钟
+- 隔了 24 小时以上没关注
+
+中途歇 20 分钟后继续关注，数字接着累计（10 → 11 → …），不再归零。
+`compute()` 增加可选第 4 个参数 `roundOverride`（content.js 传 `followRoundSize`）；
+`followStats()` 与面板都改传它。
+
+**倒计时**：撞限冷却（cooling / ready）时，悬浮球左上角圆圈里显示倒计时 —— 有参考时长
+显示「还剩 Xm/Xh」，没有显示「已等 Xm」，等够了显示「可关注」；平时仍显示 `n/15`。
+面板休息提示也按新规则改了措辞。
+
+验证 9 项断言：歇 20 分钟不清零、连关 20 个封顶 15、满额歇够才清零、24h 重算、
+中途隔 20 分钟继续累计、冷却中 done=0；旧 followstats 测试全过。
+
+---
+
+## 2.26.21
+
+### 修「打开的帖子和 AI 自动回复的帖子不一致」
+
+截图里打开的是一条帖子，自动生成却按评论区里另一位用户的回复去写了。原因是拿错了 article：
+
+- `currentTweetCtx()` 里 `mainArticle() || $(TWEET_SEL)` 这个兜底很危险：`mainArticle()`
+  认不出当前帖子时，直接退化到**全页第一条 article** —— 那可能是别的推文（父帖 / 回复列表）。
+  → 去掉这个兜底；找不到就往下走「按指向该 ID 的链接反查」，并校验反查到的容器
+  `ownStatusId === 当前 URL 的 id` 才算数
+- `ownStatusId()` 加快速路径：新版 DOM 的时间链接 `a[id$="-time"]` 的 href 就是
+  这条推文自己的状态页，直接取其 id，不再依赖作者 handle 匹配（匹配不上时回退到
+  第一个 /status/ 链接 —— 那个可能是正文里引用/提及的别的帖子，这就是拿错文的根）
+- 老 DOM 逻辑保留（没有 -time 链接时才走作者匹配）
+
+验证 3 项断言（-time 优先、旧逻辑回退、空 art）+ ctx 回归通过。
+
+---
+
+## 2.26.20
+
+### 关注点击后计数不增加 + 悬浮球数字放大
+
+**计数不增加**：`classifyFollow(url)` 只认旧的 `friendships/(create|destroy)` 和
+`/graphql/…/(CreateFriendship|DestroyFriendship|Follow|Unfollow)`，新版接口的操作名
+可能换了大小写/写法（如 `FollowUser`），没匹配上 → 关注事件没记录 → 数字不变。
+
+- 放宽：`GQL_FOLLOW` 加 `FollowUser / UnfollowUser / FollowUsers / UnfollowUsers / CreateFollow / DestroyFollow`
+- 兜底：取 URL 最后一段当操作名，含 `follow` 判 follow、`unfollow|destroy` 判 unfollow；
+  以 `Query / List / Suggestions / Timeline / Feed / Cards` 结尾的是读接口，排除
+- 只认 x.com / twitter.com 主域名的请求（`api.x.com` 也算），防止别的域名误判
+- 诊断报告「接口探针」新增「关注相关 API」一行：命中 follow/friendship 的请求路径，
+  下次还不计数就能看到真实的关注接口 URL
+
+**悬浮球数字放大**：`.fab .fu` 9px/18px → 12px/22px（min-width 22，圆角 11）。
+
+验证 17 项 URL 分类断言（新旧写法、驼峰、Query 排除、外域排除）+ 相关回归全过。
+
+---
+
+## 2.26.19
+
+### 关注功能适配新接口 + 悬浮球直接显示关注计数
+
+**关注关系扫描（intercept.js）**
+
+2026-12 改版后用户对象变了：
+
+- 关系布尔挪到顶层 `is_following` / `is_followed_by`（旧：`legacy.following` / `relationship_perspectives.following`）
+- 用户名在 `core.screen_name`
+- 用户 ID 只在 base64 的 `id`（`"User:1109312164261576704"`）里，没有 `rest_id`
+
+`scanRelations` 三套字段都能读；没有 `rest_id` 时 decode base64 id 拿 uid。
+`postRelations` 的特征预筛补了 `"is_following"`。
+
+**悬浮球关注计数（content.js）**
+
+- 悬浮球左上角新增计数徽章 `.fu`：`本轮已关注 / 额度`（例如 `2/15`），颜色复用 `iconBadge`
+  （正常蓝 / 撞限红 / 冷却绿），悬停显示完整状态，点击打开「关注」页
+- 开关条件同关注追踪：`followTrack` 开 + 已同意数据说明才显示
+- 更新时机：`updateFollowBadge()`、`updateFabDot()`（页面变动就会走到）、30 秒定时器、授予同意时
+
+验证 5 项断言：新结构下 followRel 能认出用户名、f/fb 为 true、uid 从 base64 解出；
+6 个 intercept 回归测试全过。
+
+---
+
+## 2.26.18
+
+### 排期适配英文界面 / 12 小时制
+
+有的浏览器 X 是英文界面，aria-label、按钮文字、时间列表都是另一套：
+
+- 日期 aria-label：「2026年12月16日星期三」→「December 16, 2026」/「Wednesday, December 16, 2026」
+  → `dayMatches()` 支持中文前缀、`Date.parse`、英文月份名三种匹配
+- 时间列表：「21:15」→「9:15 PM」→ `parseOpt()` 解析 12/24 小时和 AM/PM、上午/下午
+- 确认按钮：「安排表」/「Schedule」都能匹配（原来是精确 `^Schedule$`）
+- 原生排期按钮：英文 aria-label 含 `Schedule` 的也认（`fillNativeSchedule` 之前只查「预排期」）
+
+---
+
+## 2.26.17
+
+### 修排期时间：新版时间是 15 分钟列表，不是输入框
+
+上一版往「输入时间」输入框里写任意分钟，X 不认（新版的时间列表 `[role=option]` 只有
+`0:00 / 0:15 / … / 23:45` 这 96 个 15 分钟刻度，外加一个代表当前时刻的自定义项）。
+
+- `when` 先四舍五入到最近的 15 分钟（`Date.setMinutes` 自动进位，跨小时/跨天也对），
+  再在对话框里点文字完全相同的 `[role="option"]`
+- 找不到选项时才退回输入框（兼容不用 15 分钟刻度的版本）
+- toast 显示的发布时间跟着变成取整后的值，和实际排进去的一致
+
+---
+
+## 2.26.16
+
+### 修排期时间没写进去（日期切了，时间没变）
+
+v2.26.14 把时间写进 `input[aria-label="输入时间"]` 只发了 `input` / `change` 事件 ——
+X 的 Base UI 时间输入要按 Enter 或失焦才会把文本提交进 React 状态，所以日历日期切了、
+时间还是旧值。
+
+- 填完时间后补发 `keydown Enter` / `keyup Enter` + `blur()`
+- 时间列表 `[role="option"]` 里若有和「H:MM」完全相同的选项，直接点它（最可靠的提交方式）
+
+---
+
+## 2.26.15
+
+### 诊断报告加「发帖框排期」状态行
+
+新版发帖框里 ▾ 有没有挂上，光看截图说不清。`compose-schedule.js` 暴露 `X.schedDiag()`：
+
+```
+enabled=true / dialog=1 有textarea=1 有预排期按钮=1 / caret=1 btn=0
+```
+
+`caret=0` 说明没挂上，`dialog=0` 说明没找到发帖弹窗，`有预排期按钮=0` 说明 aria-label 没匹配上。
+诊断报告新增 `[发帖框排期]` 一节读这行。
+
+---
+
+## 2.26.14
+
+### 一键排期适配新版发帖框 / 排期弹窗
+
+新版 X 把发帖框改成 `role=dialog` 弹窗 + `<textarea aria-label="有什么新鲜事？">`，
+没有 `toolBar` / `tweetTextarea_N` / `scheduleOption`，排期按钮挂不上、弹窗也填不了。
+按用户给的两份结构快照重接：
+
+- `ensureButtons()` 新增新版分支：在含 textarea 的 dialog 里找
+  `button[aria-label*="预排期"]`（原生排期按钮），把 ▾ 菜单挂到它旁边；
+  `aria-label` 含「回复」的 textarea（回复框）不挂
+- `draftOf` / `composerItems` / `editorAt` / `editorHas` / `fillEditorAt`：
+  支持 `<textarea>` 发帖框（原生 setter + input 事件，兼容 React 受控）
+- `sendButtonOf`：新版回退按按钮文字「发帖 / Post」找
+- `fillNativeSchedule`：优先级 `button[aria-label*="预排期"]`，并分支到新的
+  `fillScheduleNew(dlg, when)`：
+  - 日历 `[role="gridcell"] button[aria-label="YYYY年M月D日星期X"]` 点目标日期
+    （找不到点「下个月」最多 2 次）
+  - `input[aria-label="输入时间"]` 填 `H:MM`
+  - 点文字为「安排表」的按钮，等弹窗关闭；失败按 Esc 关掉
+- `lastXScheduled()`：接口先走 `https://api.x.com/graphql/`，再兜底旧 `x.com/i/api/graphql/`
+
+旧 DOM 分支全部保留（有 select 就还走老逻辑）。
+
+**未实测**：还没在新版页面上真点过 —— 「输入时间」的格式（`H:MM` 还是 `HH:MM`）要实跑确认；
+日历时间列表里还出现过非 15 分整的选项，说明输入框接受任意分钟，这是走的它的思路。
+
+---
+
+## 2.26.13
+
+### 「复制页面结构」折叠日历格
+
+新版排期日历有 35+ 个 `[role="gridcell"]`，每个带一串装饰 div，260 个节点预算全被吃光，
+时间选择和确认按钮被截在预算外。
+
+- `role="gridcell"` 的整棵子树折叠成一行，保留里面日期按钮的 aria-label
+- 节点预算 260 → 420，字符上限 9000 → 13000
+
+---
+
+## 2.26.12
+
+### 「复制页面结构」优先导出发帖框弹窗
+
+排期功能（compose-schedule.js）挂在旧版 DOM 的 `[data-testid="toolBar"]` /
+`tweetTextarea_N` / `scheduleOption` 上，新版 X 界面里这些节点全没了 —— 发帖框换成了
+`<textarea>`，排期按钮和串贴都不显示。要适配得先看到新版发帖框的 DOM。
+
+- `dumpPageStructure()`：有可见的 `[role="dialog"]` 时优先输出最后一个弹窗的结构
+  （root=dialog），没有才导主栏
+
+---
+
+## 2.26.11
+
+### 曝光徽章诊断增强：详情页徽章「在 DOM 里但看不见」
+
+v2.26.10 的报告里，详情页 `[每小时曝光]` 显示 4 条推文 `锚点=ok 徽章=有` ——
+徽章节点确实插进了 DOM，但用户看不到。需要知道它插进了哪个容器、尺寸是不是 0。
+
+- `viewsDiagText()` 的每行徽章状态从「有/无」扩成：
+  `有 宽x高 @x,y display=… vis=… 父=标签.前两个class`
+- 没有其它逻辑改动
+
+---
+
+## 2.26.10
+
+### 首屏接口数据在 content.js 就绪前会被丢掉（个人主页徽章不显示）
+
+`intercept.js` 在 `document_start` 就包住了 fetch，`content.js` 在 `document_idle` 才注册
+`message` 监听。个人主页首屏的 `UserTweets` 响应往往比 content script 早到 —— 直接
+`postMessage` 出去没人听，浏览量数据丢了，徽章自然不显示。首页时间线因为往下滚会触发新请求，
+所以之前看起来是好的。
+
+BlueV 的 `flow-main.js` 正是用「先缓存、等配置消息再重发」解决时序问题的。照做：
+
+- `intercept.js` 新增 `emit()` / `pendingMsgs` 缓冲：content 未就绪时先把 tweets / views /
+  apiDiag / 关注事件存着（最多 120 条）
+- content.js boot 时会调 `pushFollowCtl()` 发一帧 CTL 消息，intercept 收到第一帧就把
+  缓冲补发出去（`flushPending`），之后转为直发
+- intercept VERSION 5 → 6
+
+验证 6 项断言：首屏响应先缓冲、CTL 到达后补发 views/tweets、作者映射完整、
+就绪后新响应直接发；其余 intercept 回归测试全过。
+
+另外：诊断报告新增 `[每小时曝光]` 一节，逐条列出前 4 个 article 的
+`id / 作者 / views 记录 / 锚点 / 徽章`，下次徽章不显示时能直接看出卡在哪一步。
+
+---
+
+## 2.26.9
+
+### 适配新版接口响应：作者映射 + 浏览量（徽章恢复）
+
+v2.26.8 的推文响应样本确认了新版 GraphQL 结构：
+
+- 推文节点仍带 `rest_id` / `views`（`views: {count:"12345"}`）
+- `legacy` 被砍到 4 个字段（`conversation_id_str, entities, lang, possibly_sensitive`），
+  没有 `id_str` / `user_id_str` / `created_at` / `in_reply_to_*`
+- 作者变成 `core.user_results.rest_id` + `result.core.screen_name`（原来在 `result.legacy.screen_name`）
+- 用户名出现在 `core.screen_name`
+
+对应修改 `intercept.js`：
+
+- `pickScreenName` 增加 `o.core.screen_name` 和 `o.result.core.screen_name`
+- 推文作者 ID 退到 `core.user_results.rest_id`
+- 发布时间 `legacy.created_at` 没了 → 用推文 ID（雪花 ID 前 41 位）反推，`views.at` 不再为空
+  —— 这是徽章能重新算流速的关键（没有发布时间就算不出 /h）。顺带一提 BlueV 的
+  `flow-main.js` 用的是同一招
+- `sampleTweetShape` 额外采 `views` / `counts` / `details`，报告里能看到
+
+验证 7 项断言：用报告里的真实结构构造响应，作者映射、views 数值、雪花反推时间都对；
+其余拦截测试回归通过。
+
+**未恢复**：回复关系（`in_reply_to_*`）在新版 legacy 里没有了，互动记账
+「你回TA / TA回你」还得看 `details` / `counts` 里有没有，等下一份报告。
+
+---
+
+## 2.26.8
+
+### 接口探针：采样 TweetDetail 的推文对象结构
+
+v2.26.7 的报告显示新版接口已进 `extract`（`HomeTimeline` / `TweetDetail` /
+`TweetResultByRestId` 都解析成功），但推文对象的 `legacy` 只剩
+`conversation_id_str, entities, lang, possibly_sensitive` 四个字段，`user` 只剩
+`name, screen_name` —— 没有 `id_str` / `user_id_str` / `in_reply_to_*` / `views`，
+所以提不出推文、学不到用户 ID。
+
+- 新增 `sampleTweetShape()`：在 `TweetDetail` / `TweetResultByRestId` 响应里找
+  `legacy` 字段最多的那个对象，记录 `data` keys、对象 keys、`legacy` keys 和 700 字 JSON 片段
+- 诊断报告「接口探针」下新增「推文响应样本」一行
+- intercept VERSION 4 → 5
+
+验证 6 项断言：dataKeys / nodeKeys / legacyKeys / snippet 都正确采到。
+
+---
+
+## 2.26.7
+
+### 接口探针升级：采样被预筛跳过的响应
+
+v2.26.5 的探针显示：新版接口路径是 `/graphql/<id>/<操作名>`（没有 `/i/api/` 前缀），
+6 个请求里 5 个被 `handleText` 的文本预筛跳过 —— HomeTimeline 的响应里连 `rest_id` /
+`views` / `screen_name` 这些旧字段名都不存在了，得看真实结构才知道怎么解。
+
+- `noteSkipSample()`：记录被跳过的响应（最多 2 个）的 URL、顶层 keys、data 的 keys，
+  不是 JSON 时截前 300 字
+- `parsedUrls`：记录解析成功的路径
+- 诊断报告「接口探针」下面多出「预筛跳过样本」「解析成功的路径」两行
+- intercept VERSION 3 → 4
+
+验证 10 项断言：新版形状响应被跳过后有样本（keys/dataKeys）、旧形状响应仍能解析并记路径。
+
+---
+
+## 2.26.6
+
+### 失效的旧内容脚本不再伪装成 v2.0.0
+
+扩展重载后，之前打开的标签页里还残留着旧的内容脚本。它的 `chrome.runtime` 已经失效，
+`version()` 的 catch 分支回落成了 `"2.0.0"`，导致诊断报告标题显示一个不存在的版本号，
+排查时看不出「这份报告来自旧代码」。而且 SPA 导航（点左侧导航回首页）不会重新注入内容脚本，
+所以那个标签页会一直跑旧代码。
+
+- `version()`：`chrome.runtime.id` 不存在 / `getManifest()` 抛错时返回「失效·请刷新页面」
+- 报告标题变成 `v失效·请刷新页面`，一眼就知道这个页面需要 F5
+
+---
+
+## 2.26.5
+
+### 接口探针 + 放宽 GraphQL 识别（修徽章没数据的根）
+
+v2.26.4 后诊断显示：`article 数 = 3`、`author` 有值、`正文长度 = 126`、
+`评论已加载 = 2` —— 改版适配生效，正文 / 作者 / 评论都能读了。但 `intercept.js 收到批次 = 0`
+还是 0，所以依赖接口数据的每小时曝光徽章、互动记账、关注/取关事件都没有数据。
+
+两种可能：新版 X 的接口路径不再带 `/i/api/graphql/`；或者响应字段名换了，被
+`handleText` 的文本预筛一刀切掉。两种都堵上：
+
+- `isGraphQL` 放宽到「URL 含 `/graphql` 或 `/i/api/`」
+- 文本预筛新增 `view_count` / `rest_id` 两个字段名，字段改名不会整条跳过
+- intercept 版本 2 → 3，重载扩展后能热替换已注入的旧版
+- 新增接口探针 `noteApiUrl`：统计见到多少 API 请求与最近 12 条路径；
+  `handleText` 分别记 进解析 / 预筛跳过 / 解析成功 / 解析为空，通过 `apiDiag` 消息上报
+- 诊断报告「[X 接口数据]」新增一行「接口探针」
+
+验证 8 项断言：新版路径 `/i/api/2/graphql/...` 被识别、路径被记录、
+进解析与解析成功各 1、tweets 消息正常吐出。
+
+---
+
+## 2.26.4
+
+### 适配 X 改版 DOM：推文选择器统一、正文与作者兜底
+
+拿到「复制页面结构」的输出后确认的新版 DOM：
+
+- 推文根节点：`article[data-testid="tweet"]` → `<article role="none">`（没有 testid）
+- 作者行：`data-testid="User-Name"` → `[id$="-author"]`（里面的链接没有 role="link"）
+- 正文：`data-testid="tweetText"` → `span[class*="text-[length:inherit]"]`
+- 虚拟列表：`cellInnerDiv` → `li[data-index] > div.contents`
+
+改法：
+
+- 新增 `TWEET_SEL = 'article[data-testid="tweet"], article[role="none"]'`，把 content.js 里
+  17 处写死的旧选择器全部换掉。每小时曝光徽章 `viewsBadgesIn`、未回关高亮 `badgeArticle`、
+  `mainArticle`、`collectThread` 等都靠这条
+- `userNameBox()`：`User-Name` 取不到时退 `[id$="-author"]`
+- `tweetTextEl()`：`tweetText` 取不到时退 `span[class*="text-[length:inherit]"]`
+- `badgeArticle` 的作者取不到时退 `authorOf`（单段路径链接扫描）
+- `findBadgePlacement` 的作者行兜底也认 `[id$="-author"]`
+
+验证：8 项新版 DOM 断言 + 回归（推文正文、ctx 兜底、图片提取、抬杠过滤、关注统计、关注请求识别）。
+
+**未覆盖**：串贴/排期按钮依赖 `[data-testid="toolBar"]`，那块的新 DOM 还没拿到；
+曝光数据本身依赖 intercept 采到 `views`，装了这版之后如果徽章还不出现，先看诊断里的 intercept 批次。
+
+---
+
+## 2.26.3
+
+### 诊断页新增「复制页面结构」
+
+X 改版后 `article[data-testid="tweet"]` / `cellInnerDiv` 都是 0，受影响的不止读原帖：
+每小时曝光徽章、未回关高亮、串贴按钮都挂在这些节点上，全部静默失效（`viewsBadgesIn`
+就是 `matchAll('article[data-testid="tweet"]').forEach(viewsBadgeArticle)`，0 条 article = 0 个徽章）。
+
+要适配新 DOM 得先看到它长什么样。诊断页新增按钮「复制页面结构」，输出主栏的骨架：
+
+- 标签、id、前 3 个 class、`data-testid`、`role`、`aria-label`、`lang`
+- 直接文本节点的前 28 字（不重复子孙文本）
+- 最多 260 个节点、9000 字符，超出截断
+- 不读任何输入框的值，不碰 token / 凭据
+
+验证逻辑：跳过 script/style/svg、只取直接文本、节点数与字符数封顶。
+
+---
+
+## 2.26.2
+
+### X 改版兜底：不再依赖 data-testid 读原帖
+
+诊断报告显示：帖子详情页上 `article 数 = 0`、`cellInnerDiv = 0`、左侧导航的头像链接也没有，
+但回复输入框还在。说明 X 把 DOM 结构换了（或在做 A/B 测试），面板依赖的测试 id 全部失效。
+
+新增三条不依赖 testid 的兜底：
+
+- 作者：`User-Name` 节点没了时，取容器里第一个「单段路径」的链接（`/home`、`/i` 这类保留路径跳过）
+- 正文：`tweetText` 没了时，取第一个带 `lang` 的文本块（排除表单和 contenteditable，别把草稿当正文）
+- 定位：整页没有 `article` 时，用「指向当前帖子 ID 的链接」反查 cell；再不行，取主栏第一个
+  带 lang 的文本块，往上找到第一个含图/视频的容器当帖子根
+
+诊断报告新增「结构探针」一行：`div[lang]` 数 / iframe 数 / shadowHost 数 / body 文本字数。
+下一轮如果还是空，看这行就知道是 shadow DOM、iframe，还是页面根本没有文本。
+
+验证 8 项断言：作者兜底跳过保留路径、正文兜底跳过表单与空白、定位到含媒体容器、
+无文本块返回 null、ctx 接上兜底、报告含探针。
+
+**未实测**：还没见到底层 DOM 长什么样，这一版是按最可能的形态写的兜底。
+
+---
+
+## 2.26.1
+
+### 修复：换服务商后 Base URL「切不过去」
+
+用户反馈把 Base URL 改成 `https://api.deepseek.com` 后切不过去。查下来是两个问题叠在一起。
+
+**一、真 bug：域名授权从来没成功过**
+
+`ensureOrigin()` 先调 `chrome.permissions.contains()`，再在它的**异步回调**里调
+`chrome.permissions.request()`。Chrome 要求 `request()` 必须落在用户手势的同步调用栈里，
+异步一绕手势就过期，直接拒绝（`This function must be called during a user gesture`）。
+
+结果：切到任何 `host_permissions` 之外的新域名，权限都申请不下来 → 后台 fetch 被浏览器拦
+→ 表现为「保存显示成功，但请求全失败」。点「授权域名」按钮也是同一个写法，同样是坏的。
+默认的 DashScope 域名早就写死在 `host_permissions` 里，所以这个坑一直没暴露。
+
+修法：直接调 `request()` —— 已授权时它会立刻回调 `true` 且不弹窗，前置 `contains` 本来就是多余的。
+顺带修了两个把问题藏起来的 UX：
+
+- 保存时没拿到授权，不再显示「已保存」，而是明确报「已保存，但 xxx 未授权，请求会被拦截」
+- 「测试连接」在未授权时直接中止，不再拿 `Failed to fetch` 这种假错误去测
+
+**二、不是 bug：模型 id 是各服务商自己的**
+
+下拉框里全是百炼的模型 id（`deepseek-v4.1-flash` 是百炼上架的），DeepSeek 官方只有
+`deepseek-chat` / `deepseek-reasoner`。只改 Base URL 不改模型名必然失败，
+而且 DeepSeek 对未知模型返回的是 400 `Model Not Exist`，不是 404，原来的分类会把它
+当普通 HTTP 错误原样吐出来。
+
+- 模型下拉框新增「DeepSeek 官方」分组（注明未在本仓库实测），组名里写明要改 Base URL
+- `classify()` 把 400 的 `Model Not Exist` / `invalid model` 也归到 `not_found`，提示里点名该换什么
+- 404 提示补一句 Base URL 末尾带不带 `/v1` 各家不同
+- Base URL 输入框下的说明和 README 都补上「模型名也要一起换」，并给了 DeepSeek 的完整示例
+
+验证：22 项断言（错误分类 8 项、模型分组 6 项、权限调用形态 8 项）。
+
+**未实测**：真实 Chrome 里点保存会不会弹域名授权框 —— 这只能在浏览器里看。沙箱能测的只是
+调用形态（确认没有再用异步回调绕掉手势）。
+
+### 回复不再抬杠：只认同、不反问
+
+用户贴出三条实际生成结果，全是抬杠：追问数据来源（五千万这个数你从哪扒来的）、
+否定对方逻辑（这逻辑我不太认同）、先反问再甩自己观点（电影院没人怪张一鸣？…）。
+
+**提示词**（`defaults.js`）
+
+- 规矩 2 从「不同意给一句理由」改成「永远顺着原帖的立场说」：同意就把话说具体
+- 规矩 6 加「不反问、不纠正人」
+- 招式里的「短反问」删掉，换成「接话茬」：顺着结论补自己的见闻，不加转折词
+- 新增「只能同意，不当裁判」：数据来源、逻辑、观点站不站得住，都不是要碰的东西
+- 「有观点」风格不再允许反驳，改成「更狠地同意」
+
+这里故意没写抬杠的禁例原文。仓库里有一条实测教训（见提示词上方注释）：
+给说教加禁例反而让说教率从 9% 升到 12%，所以只写正面该怎么说。
+
+**硬过滤**（`background.js`）
+
+提示词管不住的用机器兜底，四条新规则：
+
+- `BAN_CONTRA`：我不太认同 / 不赞同 / 说不通 / 站不住 / 你从哪 / 有零有整 /
+  给个出处 / 要个出处 / 哪来的数 …
+  不裸禁「这逻辑」——「这逻辑没毛病」是在赞同，禁了会误杀
+- `BAN_SNARK`：真看得起 / 真有你的 / 你开心就好 / 你可真会…/ 难为你了（阴阳反讽）
+- 问句硬拦：除「提问引导」风格外，出现 `？` 或 `?` 整条丢掉
+- 反问补漏：中文反问经常不带问号（「这不坑人吗」），所以句末的「吗」单独判一次
+
+**代价**：真实好奇语气的句子（真的 xx 吗？/ 在吗）也会被丢。想提问请选「提问引导」风格，
+它是唯一允许问句的。
+
+验证 26 项断言：两轮用户贴出的 6 条抬杠全部拦下（成因分别是抬杠 3 条、反问 2 条、阴阳 1 条）、
+10 条朋友式接话零误杀（含「这逻辑没毛病」「给个链接我也去看看」「我妈做的菜」这些边界样本）、
+ask 风格放行问句、整批过滤与全坏报错正常。
+
+**未实测**：没在真实帖子上跑过，抬杠率降多少要重跑 77 帖样本才知道。
+
+**注意**：如果你在弹窗里手改过系统提示词，旧的那份会整份盖住新提示词 ——
+点提示词旁边的「恢复默认」才会用上这版。硬过滤不受影响，改了提示词也照样生效。
+
+### 修复：纯视频帖被判定为「正文、配图、评论全空」
+
+打开一条无正文的视频帖，面板一直卡在「正文、配图、评论全空，AI 没有可参考的内容」。
+
+两个原因叠在一起：
+
+- `imagesOf()` 只扫 `<img>`。视频帖的封面在 `<video poster="https://pbs.twimg.com/...">` 上，
+  不是 `<img>`，所以配图数永远是 0；纯视频帖又没有 `tweetText`，三个输入全空
+- 工具栏 AI 按钮构造 ctx 时漏了 `images` 字段（只有面板那条路径带），
+  所以走工具栏按钮时，连图片帖都会被判成「没有配图」
+
+修法：
+
+- `imagesOf()` 增加 `video[poster]` 扫描，和 `<img>` 共用同一套「限定 pbs.twimg.com +
+  路径白名单 + 补 name= 尺寸 + 去重」逻辑
+- `imagesOf()` 增加 `srcset` 兜底：懒加载的图 `src` 可能为空，URL 只在 srcset 里
+- 工具栏按钮的 ctx 补上 `images: imagesOf(art)`
+
+验证 12 项断言（从 `content.js` 原样提取 `imagesOf` 单测）：poster 命中并补尺寸、
+普通图片、srcset 兜底、头像/外站过滤、重复去重、无媒体返回空。
+
+用户反馈「不需要看图，只读文字就行」，所以又补了正文提取的兜底：
+
+- `tweetTextOf` 增加长文容器（`twitterArticleReadView` / `noteTweet` /
+  `longformRichTextComponent`），以及「tweetText 被挪到 article 外层」时的
+  `cellInnerDiv` 兜底
+- 精确匹配失败、且整页都没有 `article[data-testid="tweet"]` 时，用「指向当前帖子 ID 的
+  链接」反查它所在的 `cellInnerDiv`，再退回主栏 / body。不直接拿主栏第一条 ——
+  打开一条回复时，最上面是它的父帖，拿错正文就会张冠李戴
+- 诊断页新增「页面结构」一栏：article / 主栏 / tweetText / cell 各自的数量。
+  出「无正文」时先看这行，就知道是整页没有推文节点、还是文字在别的容器里
+
+验证 8 项断言：常规帖、两种长文容器、外置 tweetText、空文章、主栏兜底；
+另 8 项 `currentTweetCtx` 分支断言：article 命中、无 article 时按链接反查 cell、
+退回主栏、退回 body 不崩。
+
+**唯一读不到的情况**：屏幕上的字其实是图片（截图、海报、长图）。那种没有 DOM 文本，
+必须开「配图时自动看图」。
+
+**未实测**：真实视频帖上还没跑过。如果那条帖子其实有文字，问题就不在配图 ——
+看面板「诊断」页的「正文长度」和「配图」两项，把数字发我。
+
+---
+
 ## 2.25.0
 
 ### 省流模式扩到视频

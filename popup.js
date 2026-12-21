@@ -15,7 +15,8 @@
   var TOGGLES = ["autoGenerate", "autoFill", "showAiBtn", "showFab", "translateUI",
     "highlightFollow", "trackInteractions", "useComments", "autoScrollComments",
     "disableThinking", "useVision", "autoLike", "hardFilter",
-    "followTrack", "followShowBadge", "rerank", "autoCopyFirst", "blockPostImages"];
+    "followTrack", "followShowBadge", "rerank", "autoCopyFirst", "blockPostImages",
+    "viewsBadge", "viewsMineOnly", "showComposerTools"];
 
   var CUSTOM = "__custom__";
 
@@ -211,13 +212,23 @@
     var o = originOf();
     if (!o) { status("Base URL 必须是合法的 https 地址", "err"); return Promise.resolve(false); }
     return new Promise(function (resolve) {
-      chrome.permissions.contains({ origins: [o] }, function (has) {
-        if (has) { resolve(true); return; }
+      // 必须在用户手势里直接调 request()。旧写法是先 contains()，在它的异步回调里
+      // 再 request() —— 那时手势已经过期，Chrome 直接拒绝（This function must be
+      // called during a user gesture），结果换到新服务商后域名永远授权不上，
+      // 请求全被浏览器拦掉，用户看到的就是「Base URL 切不过去」。
+      // 已授权时 request() 会立刻回调 true 且不弹窗，所以不需要前置 contains。
+      try {
         chrome.permissions.request({ origins: [o] }, function (granted) {
-          if (granted) { if (!silent) status("已授权访问 " + o, "ok"); resolve(true); }
-          else { status("未授权 " + o + "，AI 请求会被浏览器 CORS 拦截", "err"); resolve(false); }
+          var lastErr = chrome.runtime.lastError;
+          if (granted) { if (!silent) status("已授权访问 " + o, "ok"); resolve(true); return; }
+          status("未授权 " + o + (lastErr && lastErr.message ? "（" + lastErr.message + "）" : "") +
+            "，AI 请求会被浏览器拦截。点「授权域名」重试。", "err");
+          resolve(false);
         });
-      });
+      } catch (e) {
+        status("申请域名权限失败：" + e.message, "err");
+        resolve(false);
+      }
     });
   }
 
@@ -232,9 +243,12 @@
     btn.textContent = "测试中…";
     status("正在连接 " + cfg.baseUrl + " …");
 
-    ensureOrigin(true).then(function () {
+    ensureOrigin(true).then(function (granted) {
+      // 没授权就别发请求了：不然拿到的只是 Failed to fetch，会把真正的错误盖掉
+      if (!granted) { btn.disabled = false; btn.textContent = "测试连接"; return null; }
       return send({ type: "xrh:models", cfg: cfg });
     }).then(function (res) {
+      if (!res) return;
       btn.disabled = false;
       btn.textContent = "测试连接";
       if (!res.ok) { status(res.error || "连接失败", "err"); return; }
@@ -268,12 +282,23 @@
 
     var btn = $("saveBtn");
     btn.disabled = true;
-    ensureOrigin(true).then(function () {
-      var o = {};
-      o[CFG_KEY] = cfg;
-      chrome.storage.local.set(o, function () {
-        btn.disabled = false;
-        status("已保存。已打开的 x.com 标签页会自动热生效，个别改动需刷新页面。", "ok");
+    var wantOrigin = originOf();
+    ensureOrigin(true).then(function (granted) {
+      // 存之前和已有配置合并。弹窗表单里没有的字段（串贴的 schedMin/schedMax、
+      // 曝光的 viewsRefreshMin 等）不能被这一份 cfg 整盘覆盖掉 —— 否则在弹窗点一次
+      // 保存，用户自己调的排期间隔就被悄悄重置回默认值。
+      chrome.storage.local.get([CFG_KEY], function (r) {
+        var o = {};
+        o[CFG_KEY] = Object.assign({}, (r && r[CFG_KEY]) || {}, cfg);
+        chrome.storage.local.set(o, function () {
+          btn.disabled = false;
+          if (!granted) {
+            // 配置照存，但必须让用户知道域名没授权、请求会被拦 —— 不能报「已保存」了事
+            status("已保存，但 " + wantOrigin + " 未授权，AI 请求会被浏览器拦截。点「授权域名」重试。", "err");
+            return;
+          }
+          status("已保存。已打开的 x.com 标签页会自动热生效，个别改动需刷新页面。", "ok");
+        });
       });
     });
   });

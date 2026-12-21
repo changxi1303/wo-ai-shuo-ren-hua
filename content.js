@@ -16,6 +16,27 @@
   var $ = function (s, r) { return (r || document).querySelector(s); };
   var $$ = function (s, r) { return Array.prototype.slice.call((r || document).querySelectorAll(s)); };
 
+  // 推文根节点。旧版是 article[data-testid="tweet"]；2026-12 改版后变成
+  // <article role="none">（没有 testid），所以统一走这一条选择器。
+  var TWEET_SEL = 'article[data-testid="tweet"], article[role="none"]';
+
+  // 作者行。旧版 data-testid="User-Name"；改版后 id 以 -author 结尾（如 _r_2o_-author）。
+  function userNameBox(art) {
+    if (!art || !art.querySelector) return null;
+    return art.querySelector('[data-testid="User-Name"]') || art.querySelector('[id$="-author"]');
+  }
+
+  // 正文节点。旧版 data-testid="tweetText"；改版后正文在
+  // span[class*="text-[length:inherit]"] 里（包在 div.max-w-full.text-body 下）。
+  function tweetTextEl(art) {
+    if (!art || !art.querySelector) return null;
+    return art.querySelector('[data-testid="tweetText"]') ||
+      art.querySelector('span[class*="text-[length:inherit]"]') ||
+      art.querySelector('[data-testid="twitterArticleReadView"]') ||
+      art.querySelector('[data-testid="noteTweet"]') ||
+      art.querySelector('[data-testid="longformRichTextComponent"]');
+  }
+
   // 包含 root 自身的查询（MutationObserver 回调里 root 可能就是目标节点）
   function matchAll(sel, root) {
     root = root || document.body;
@@ -145,11 +166,19 @@
     var onError = function (msg) {
       saveFails++;
       if (/QUOTA_BYTES|quota|too large|maximum|exceeded/i.test(msg || "")) {
-        // 配额满：先淘汰最久没互动的追踪对象，再重试一次
+        // 配额满：先丢曝光采样（可再生，下次刷到又会记上），不够再淘汰最久没互动的追踪对象。
+        // 顺序有讲究 —— handles 是长期积累的互动账本，丢了就真没了；views 只是速率样本。
         var a = acct();
+        var vFreed = 0;
+        if (a && a.views) {
+          var vkeys = Object.keys(a.views);
+          vFreed = Math.ceil(vkeys.length * 0.5);
+          vkeys.sort(function (x, y) { return (a.views[x].t || 0) - (a.views[y].t || 0); });
+          for (var vi = 0; vi < vFreed; vi++) delete a.views[vkeys[vi]];
+        }
         var freed = a ? evictOldestHandles(a, Math.max(20, Math.ceil(Object.keys(a.handles).length * 0.2))) : 0;
         dirty = true;
-        toast("本地存储已满，自动清理了 " + freed + " 个最久没互动的追踪对象后重试保存", "err", 7000);
+        toast("本地存储已满，自动清理了 " + vFreed + " 条曝光记录和 " + freed + " 个最久没互动的追踪对象后重试保存", "err", 7000);
         setTimeout(flushSave, 400);
         return;
       }
@@ -626,12 +655,35 @@
   function currentTweetCtx() {
     var id = currentTweetId();
     if (!id) return null;
-    var art = mainArticle() || $('article[data-testid="tweet"]');
+    // 1) 正常路径：精确定位这条帖子所在的 article（新旧 DOM 都走 TWEET_SEL）
+    //    注意：mainArticle() 找不到时绝不能退回 $(TWEET_SEL)（全页第一条 article）——
+    //    那可能是别的推文（父帖 / 回复列表 / 时间线背景），会拿错正文生成。
+    //    下面有按「指向这条帖子 ID 的链接」反查，实在不行才用启发式。
+    var art = mainArticle();
+    // 2) 连 article 都找不到（长文页、实验版 DOM）：用「指向这条帖子 ID 的链接」反查
+    //    它所在的 cell。不能直接拿主栏第一条 —— 打开一条回复时，最上面是它的父帖，
+    //    拿错正文就会张冠李戴。
+    var root = art;
+    if (!root) {
+      var col = $('[data-testid="primaryColumn"]') || $('main') || $('[role="main"]') || document.body;
+      var links = matchAll('a[href*="/status/' + id + '"]', col);
+      for (var li = 0; li < links.length && !root; li++) {
+        var cand = links[li].closest('[data-testid="cellInnerDiv"]') ||
+               links[li].closest("article") || null;
+        if (!cand) continue;
+        // 这个链接也可能只是别处提到它的链接（引用/回复），确认容器真的是这条帖子
+        var cid = "";
+        try { cid = ownStatusId(cand, authorOf(cand)); } catch (e) {}
+        if (!cid || cid === id) root = cand;
+      }
+      if (!root) root = heuristicPostRoot();
+      if (!root) root = col;
+    }
     var author = "", src = "", images = [];
-    if (art) {
-      author = authorOf(art);
-      src = tweetTextOf(art);
-      images = imagesOf(art);
+    if (root) {
+      author = authorOf(root);
+      src = tweetTextOf(root);
+      images = imagesOf(root);
     }
     return { id: id, author: author, src: src, images: images, url: location.href };
   }
@@ -922,7 +974,7 @@
   function conversationCell(art) {
     var cell = art.closest ? art.closest('[data-testid="cellInnerDiv"]') : null;
     if (!cell) return null;
-    var arts = $$('article[data-testid="tweet"]', cell);
+    var arts = $$(TWEET_SEL, cell);
     if (arts.length < 2 || arts.length > CONV_CELL_MAX) return null;
     return { cell: cell, arts: arts, idx: arts.indexOf(art) };
   }
@@ -945,7 +997,7 @@
   }
 
   function replyTargets(art) {
-    var body = art.querySelector('[data-testid="tweetText"]');
+    var body = tweetTextEl(art);
     var nameBox = art.querySelector('[data-testid="User-Name"]');
     var out = [];
     var push = function (h) {
@@ -1004,12 +1056,12 @@
   // 抽样把一条推文的真实结构打出来。X 改版时靠这个直接定位，不用猜。
   function articleAnatomy(limit) {
     var lines = [];
-    var arts = matchAll('article[data-testid="tweet"]', document.body).filter(function (a) {
+    var arts = matchAll(TWEET_SEL, document.body).filter(function (a) {
       return authorOf(a) === DATA.me;
     });
     if (!arts.length) return "本页没有 author === @" + DATA.me + " 的 article（authorOf 可能也失效了）";
     arts.slice(0, limit || 2).forEach(function (art, i) {
-      var body = art.querySelector('[data-testid="tweetText"]');
+      var body = tweetTextEl(art);
       var nameBox = art.querySelector('[data-testid="User-Name"]');
       lines.push("--- 我发的第 " + (i + 1) + " 条 ---");
       lines.push("  tweetText: " + (body ? "有（" + (body.textContent || "").trim().slice(0, 30) + "）" : "没有"));
@@ -1049,7 +1101,7 @@
   function scanMyReplies(root) {
     if (!CFG.trackInteractions || !DATA.me) return 0;
     var added = 0;
-    matchAll('article[data-testid="tweet"]', root || document.body).forEach(function (art) {
+    matchAll(TWEET_SEL, root || document.body).forEach(function (art) {
       if (authorOf(art) !== DATA.me) return;
       var myId = ownStatusId(art, DATA.me);
       if (!myId) return;
@@ -1071,7 +1123,7 @@
   function mainArticle() {
     var id = currentTweetId();
     if (!id) return null;
-    var arts = matchAll('article[data-testid="tweet"]', document.body);
+    var arts = matchAll(TWEET_SEL, document.body);
     for (var i = 0; i < arts.length; i++) {
       if (ownStatusId(arts[i], authorOf(arts[i])) === id) return arts[i];
     }
@@ -1082,14 +1134,14 @@
   function convCellStats(root) {
     var cells = matchAll('[data-testid="cellInnerDiv"]', root || document.body);
     var mod = 0, arts = 0, noCell = 0;
-    matchAll('article[data-testid="tweet"]', root || document.body).forEach(function (a) {
+    matchAll(TWEET_SEL, root || document.body).forEach(function (a) {
       var c = a.closest ? a.closest('[data-testid="cellInnerDiv"]') : null;
       if (!c) { noCell++; return; }
-      var n = $$('article[data-testid="tweet"]', c).length;
+      var n = $$(TWEET_SEL, c).length;
       if (n >= 2 && n <= CONV_CELL_MAX) arts++;
     });
     cells.forEach(function (c) {
-      var n = $$('article[data-testid="tweet"]', c).length;
+      var n = $$(TWEET_SEL, c).length;
       if (n >= 2 && n <= CONV_CELL_MAX) mod++;
     });
     return { cells: cells.length, modules: mod, artsInModule: arts, artsNoCell: noCell };
@@ -1110,7 +1162,7 @@
     var mainEl = mainArticle();
     if (!mainEl || authorOf(mainEl) !== DATA.me) return 0;
     var added = 0;
-    matchAll('article[data-testid="tweet"]', document.body).forEach(function (a) {
+    matchAll(TWEET_SEL, document.body).forEach(function (a) {
       if (a === mainEl) return;
       if (!(mainEl.compareDocumentPosition(a) & Node.DOCUMENT_POSITION_FOLLOWING)) return;
       var au = authorOf(a);
@@ -1131,11 +1183,11 @@
     if (!CFG.trackInteractions || !DATA.me) return { inn: 0, out: 0 };
     var seenCells = [];
     var res = { inn: 0, out: 0 };
-    matchAll('article[data-testid="tweet"]', root || document.body).forEach(function (art) {
+    matchAll(TWEET_SEL, root || document.body).forEach(function (art) {
       var cell = art.closest ? art.closest('[data-testid="cellInnerDiv"]') : null;
       if (!cell || seenCells.indexOf(cell) >= 0) return;
       seenCells.push(cell);
-      var arts = $$('article[data-testid="tweet"]', cell);
+      var arts = $$(TWEET_SEL, cell);
       if (arts.length < 2 || arts.length > CONV_CELL_MAX) return;
       for (var i = 1; i < arts.length; i++) {
         var prev = arts[i - 1], cur = arts[i];
@@ -1592,7 +1644,7 @@
   // 手动触发 + 诊断用：跑一遍全部扫描，把过程数据回给面板显示
   function scanNow() {
     detectMe();
-    var arts = matchAll('article[data-testid="tweet"]', document.body);
+    var arts = matchAll(TWEET_SEL, document.body);
     var mine = 0, withTarget = 0, targets = [];
     arts.forEach(function (a) {
       if (authorOf(a) !== DATA.me) return;
@@ -1642,6 +1694,7 @@
   // 安全：MAIN world 的内容可被页面脚本影响，所以这里把所有输入当不可信数据校验，
   // 只接受严格的 handle 字符集和长度，数量也设上限。
   var API_MARK = "__xrh_api__";
+  var apiDiag = null;   // intercept.js 上报的接口探针（看到哪些 URL / 卡在哪一步）
   var apiStats = {
     msgs: 0, tweets: 0, outAdded: 0, inAdded: 0, lastAt: 0,
     unknownUser: 0, unresolvedAuthor: 0, pending: 0, sample: null
@@ -1822,7 +1875,9 @@
       var d = e.data;
       if (!d || typeof d !== "object" || d.__xrh !== API_MARK) return;
       try {
-        if (d.type === "tweets") ingestApiTweets(d.users, d.tweets, d.me, d.sample);
+      if (d.type === "tweets") ingestApiTweets(d.users, d.tweets, d.me, d.sample);
+      else if (d.type === "views") ingestViews(d.views);
+      else if (d.type === "apiDiag") apiDiag = d.diag;
         // 注入脚本刚装好，来问一声当前是否已同意 —— 它可能比 content.js 先就绪
         else if (d.type === "hello") pushFollowCtl();
         else if (d.type === "followEvt") recordFollowEvent(d.event);
@@ -1854,7 +1909,7 @@
   }
 
   function followStats() {
-    return X.FSTATS.compute(F().events, Date.now(), 0);
+    return X.FSTATS.compute(F().events, Date.now(), 0, (Number(CFG.followRoundSize) || 0) || 0);
   }
   function followSettings() {
     return { roundSize: Number(CFG.followRoundSize) || 0 };
@@ -1981,6 +2036,7 @@
     F().consent = { v: X.FSTATS.CONSENT_VERSION, at: Date.now() };
     markDirty();
     pushFollowCtl();
+    updateFabFollow();
     toast("已开始记录关注/取关。数据只存在这台电脑的浏览器里。", "ok", 5000);
     renderPanel();
   }
@@ -2001,8 +2057,43 @@
     renderPanel();
   }
 
+  // 悬浮球左上角的关注计数（本轮已关注 n/额度）：不点开面板也直接看得到。
+  // 颜色和左下角计数角标一致（iconBadge）。点它打开「关注」页。
+  function updateFabFollow() {
+    if (!fab) return;
+    var old = fab.querySelector(".fu");
+    if (!followEnabled()) { if (old) old.remove(); return; }
+    var st = followStats();
+    var ph = X.FSTATS.phase(st, followSettings());
+    var b = X.FSTATS.iconBadge(st, followSettings());
+    var txt;
+    if (ph.name === "cooling" || ph.name === "ready") {
+      // 撞限冷却时圆圈里直接显示倒计时：有参考时长就显示「还剩多久」，
+      // 没有就显示「已等多久」；歇够变 ready 显示「可关注」。
+      var el2 = st.cooling ? st.cooling.elapsed : 0;
+      var ref = st.bestKnownCooldown;
+      var mins = Math.max(1, Math.ceil(((ph.name === "cooling" && ref) ? Math.max(0, ref - el2) : el2) / (X.FSTATS.CONST.MIN || 60000)));
+      txt = ph.name === "ready" ? "可关注" : (mins >= 60 ? Math.floor(mins / 60) + "h" : mins + "m");
+    } else {
+      txt = ph.done + "/" + ph.size;
+    }
+    var badge = old;
+    if (!badge) {
+      badge = el("span", { cls: "fu", text: txt });
+      // 同 .af：拦住 pointerdown/up，免得触发悬浮球拖拽或面板开合
+      badge.addEventListener("pointerdown", function (e) { e.stopPropagation(); });
+      badge.addEventListener("pointerup", function (e) { e.stopPropagation(); });
+      badge.addEventListener("click", function (e) { e.stopPropagation(); openPanel("follow"); });
+      fab.appendChild(badge);
+    }
+    if (badge.textContent !== txt) badge.textContent = txt;
+    badge.style.background = b.color;
+    badge.title = phaseTitle(ph, st);
+  }
+
   // ---------- 悬浮计数角标（默认关）----------
   function updateFollowBadge() {
+    updateFabFollow();
     var want = !!CFG.followShowBadge && followEnabled();
     if (!want) { if (followBadgeEl) { followBadgeEl.remove(); followBadgeEl = null; } return; }
     var st = followStats();
@@ -2021,16 +2112,16 @@
 
   function phaseTitle(ph, st) {
     var FS = X.FSTATS;
-    var head = "本轮已关注 " + ph.done + " / " + ph.size + "（额度来源：" + ph.from + "）";
+    var head = "最近 15 分钟已关注 " + ph.done + " / " + ph.size + "（每个名额 15 分钟后释放）";
     if (ph.name === "cooling") {
       return head + "\n撞限冷却中，已等 " + FS.formatDuration(st.cooling.elapsed) +
         (st.bestKnownCooldown ? "\n上次等 " + FS.formatDuration(st.bestKnownCooldown) + " 后恢复" : "\n还没有可参考的恢复时长") +
         "\n点击查看详情";
     }
     if (ph.name === "ready") return head + "\n等够了，可以再关注一批\n点击查看详情";
-    if (ph.name === "full") return head + "\n本轮额度用完，歇一会儿再关注\n点击查看详情";
+    if (ph.name === "full") return head + "\n名额已占满，等前面的关注陆续释放（每个 15 分钟）\n点击查看详情";
     if (ph.name === "near") return head + "\n快到额度了，注意节奏\n点击查看详情";
-    if (st.rest && st.rest.elapsed > 0) return head + "\n距上次关注 " + FS.formatDuration(st.rest.elapsed) + "，满 " + FS.formatDuration(st.rest.reset) + " 开新一轮\n点击查看详情";
+    if (st.rest && st.rest.elapsed > 0) return head + "\n距上次关注 " + FS.formatDuration(st.rest.elapsed) + "，满 15 分钟名额全部释放\n点击查看详情";
     return head + "\n点击查看详情";
   }
 
@@ -2038,6 +2129,7 @@
     if (followBadgeTimer) clearInterval(followBadgeTimer);
     // 冷却/休息是按时间推进的，不刷新角标就会停在旧数字上
     followBadgeTimer = setInterval(function () {
+      updateFabFollow();
       if (!followEnabled()) { if (followBadgeEl) { followBadgeEl.remove(); followBadgeEl = null; } return; }
       if (CFG.followShowBadge) updateFollowBadge();
       else if (followBadgeEl) { followBadgeEl.remove(); followBadgeEl = null; }
@@ -2076,10 +2168,12 @@
   // 显示在当前人身上，这里改成按 handle 比对并原地更新。
   function badgeArticle(art) {
     if (!CFG.trackInteractions) return;
-    var nr = art.querySelector('[data-testid="User-Name"]');
+    // 旧版 User-Name；新版作者行 id 以 -author 结尾
+    var nr = userNameBox(art);
     if (!nr) return;
     var a = DATA.me && acct() ? acct().handles : {};
-    var h = handleFromEl(nr.querySelector('a[role="link"][href^="/"]'));
+    // 新版作者行里的链接没有 role="link"，取不到时兜底走 authorOf（会扫单段路径链接）
+    var h = handleFromEl(nr.querySelector('a[role="link"][href^="/"]')) || authorOf(art);
     var badge = null;
     for (var i = 0; i < nr.children.length; i++) if (nr.children[i].classList.contains("xrh-badge")) badge = nr.children[i];
 
@@ -2107,7 +2201,7 @@
 
   function badgesIn(root) {
     if (!CFG.trackInteractions || !DATA.me) return;
-    matchAll('article[data-testid="tweet"]', root).forEach(badgeArticle);
+    matchAll(TWEET_SEL, root).forEach(badgeArticle);
   }
 
   // ==================== 未回关高亮 ====================
@@ -2238,20 +2332,81 @@
   }
 
   // ==================== AI ====================
+  // 正文。常规帖在 tweetText 里；长文（Article / note）不在同一个容器；
+  // 少数实验版还会把 tweetText 挪到 article 外层，所以再兜一层 cellInnerDiv。
   function tweetTextOf(art) {
-    var t = art && art.querySelector('[data-testid="tweetText"]');
+    if (!art) return "";
+    // 旧版 tweetText / 新版 span[class*="text-[length:inherit]"] / 长文容器，统一在 tweetTextEl 里
+    var t = tweetTextEl(art);
+    if (!t && art.closest) {
+      var cell = art.closest('[data-testid="cellInnerDiv"]');
+      if (cell) t = cell.querySelector('[data-testid="tweetText"]');
+    }
+    // 最后兜底：推文正文是页面上第一个带 lang 的文本块，且一定在回复编辑器之前。
+    // 排除 form / contenteditable，别把输入框里的草稿当正文。
+    if (!t && art.querySelectorAll) {
+      var blocks = art.querySelectorAll('div[lang]');
+      for (var bi = 0; bi < blocks.length; bi++) {
+        var d = blocks[bi];
+        if (d.isContentEditable) continue;
+        if (d.closest && (d.closest('form') || d.closest('[contenteditable="true"]'))) continue;
+        var txt = (d.textContent || "").trim();
+        if (txt.length >= 2) { t = d; break; }
+      }
+    }
     return t ? (t.textContent || "").trim() : "";
   }
 
+  // X 改版后 article / cellInnerDiv / tweetText 全没了时的定位兜底：
+  // 主栏里第一个带 lang 的文本块就是原帖正文，从它往上找到第一个带图/视频的容器，
+  // 那个容器就是这条帖子的根。
+  function heuristicPostRoot() {
+    var col = $('[data-testid="primaryColumn"]') || $('main') || $('[role="main"]') || document.body;
+    if (!col) return null;
+    var blocks = $$('div[lang]', col);
+    for (var i = 0; i < blocks.length; i++) {
+      var d = blocks[i];
+      if (d.isContentEditable) continue;
+      if (d.closest && (d.closest('form') || d.closest('[contenteditable="true"]'))) continue;
+      if ((d.textContent || "").trim().length < 2) continue;
+      var box = d, hops = 0;
+      while (box && hops < 6) {
+        if (box.querySelector && box.querySelector('img[src*="pbs.twimg.com"], video[poster]')) break;
+        box = box.parentElement; hops++;
+      }
+      return box || d;
+    }
+    return null;
+  }
+
   function authorOf(art) {
-    return art ? handleFromEl(art.querySelector('[data-testid="User-Name"] a[role="link"][href^="/"]')) : "";
+    if (!art) return "";
+    var a = art.querySelector('[data-testid="User-Name"] a[role="link"][href^="/"]');
+    var h = handleFromEl(a);
+    if (h) return h;
+    // 改版兜底：User-Name 节点没了时，容器里第一个「单段路径」的链接就是作者
+    // （作者链接在正文之前，正文里的 @mention 在它后面）
+    var links = art.querySelectorAll ? art.querySelectorAll('a[href^="/"]') : [];
+    for (var i = 0; i < links.length; i++) {
+      var hh = handleFromPath(pathOf(links[i].getAttribute("href")));
+      if (hh && hh !== "i" && !RESERVED_SET[hh.toLowerCase()]) return hh;
+    }
+    return "";
   }
 
   // 取这条推文自己的永久链 ID。
   // 不能简单用第一个 /status/ 链接：正文里的引用推文卡片也带 /status/，
   // 而且在时间戳之前，会把 ID 认成被引用那条。所以优先匹配作者自己的 handle。
   function ownStatusId(art, author) {
-    var links = art ? art.querySelectorAll('a[href*="/status/"]') : [];
+    if (!art) return "";
+    // 2026-12 改版：时间链接 id 以 -time 结尾，href 就是这条推文自己的状态页。
+    // 直接取它最稳，不会被正文/引用卡片里别的 /status/ 链接带偏。
+    var t = art.querySelector ? art.querySelector('a[id$="-time"]') : null;
+    if (t) {
+      var tid = statusIdFromPath(pathOf(t.getAttribute("href") || t.href || ""));
+      if (tid) return tid;
+    }
+    var links = art.querySelectorAll('a[href*="/status/"]');
     var fallback = "";
     for (var i = 0; i < links.length; i++) {
       var pth = pathOf(links[i].getAttribute("href"));
@@ -2273,8 +2428,8 @@
   function imagesOf(art) {
     if (!art) return [];
     var out = [], seen = {};
-    $$("img", art).forEach(function (im) {
-      var s = im.currentSrc || im.getAttribute("src") || "";
+    var add = function (raw) {
+      var s = String(raw || "").trim();
       if (!/^https:\/\/pbs\.twimg\.com\//.test(s)) return;   // 必须 https，且限定官方图床
       // 这里不能用 pathOf：图片 URL 带 ?format=jpg&name=small，new URL 会报 Invalid URL
       var pth = (/^https:\/\/pbs\.twimg\.com(\/[^?#]*)/.exec(s) || [, ""])[1];
@@ -2284,6 +2439,20 @@
       var want = IMG_SIZES[CFG.imageSize] || "small";
       // X 的图 URL 形如 ...jpg?format=jpg&name=small；没有 name 参数时补上
       out.push(/[?&]name=/.test(s) ? s.replace(/([?&]name=)[^&]*/, "$1" + want) : s + (s.indexOf("?") < 0 ? "?" : "&") + "name=" + want);
+    };
+    // srcset 兜底：懒加载的图 src 可能是空的，URL 只在 srcset 里
+    var fromSrcset = function (ss) {
+      if (!ss) return "";
+      var first = String(ss).split(",")[0] || "";
+      return first.trim().split(/\s+/)[0] || "";
+    };
+    $$("img", art).forEach(function (im) {
+      add(im.currentSrc || im.getAttribute("src") || fromSrcset(im.getAttribute("srcset")));
+    });
+    // 视频帖没有 <img>，封面在 <video poster> 上。不读这里，「无正文的纯视频帖」
+    // 会被判成正文/配图/评论全空，直接生成不了。
+    $$("video[poster]", art).forEach(function (v) {
+      add(v.getAttribute("poster"));
     });
     return out;
   }
@@ -2313,7 +2482,7 @@
   function collectThread() {
     var mainId = currentTweetId();
     if (!mainId) return null;
-    var arts = matchAll('article[data-testid="tweet"]', document.body);
+    var arts = matchAll(TWEET_SEL, document.body);
     if (!arts.length) return null;
 
     var mainEl = mainArticle() || arts[0];
@@ -2559,8 +2728,11 @@
               ctx = {
                 id: tid,
                 url: location.origin + pathOf(link.getAttribute("href")),
-                author: handleFromEl(art.querySelector('[data-testid="User-Name"] a[role="link"][href^="/"]')),
-                src: tweetTextOf(art)
+                author: authorOf(art),
+                src: tweetTextOf(art),
+                // 少这个字段的话，工具栏按钮拿到的 ctx 永远没有配图，
+                // 纯图片/视频帖会被判成「正文配图全空」
+                images: imagesOf(art)
               };
             } else {
               ctx = currentTweetCtx();
@@ -2602,7 +2774,7 @@
   function likeTargetFor(btn) {
     var dlg = btn && btn.closest ? btn.closest('[role="dialog"]') : null;
     if (dlg) {
-      var a = dlg.querySelector('article[data-testid="tweet"]');
+      var a = dlg.querySelector(TWEET_SEL);
       if (a) return a;
     }
     return mainArticle();
@@ -2704,6 +2876,271 @@
     }, true);   // 捕获阶段：赶在 X 自己的 handler 清空输入框、回收节点之前拿到目标
   }
 
+  // ==================== 每小时曝光 ====================
+  // 数据从哪来：intercept.js 被动观察 X 自己发出的 GraphQL 响应，把每条推文的
+  // views.count / ext_views.count 和 created_at 摘出来 postMessage 过来。
+  // 本文件不发任何额外请求，也不碰任何凭据 —— 和互动记账走的是同一条路子。
+  //
+  // 存什么：每条推文一条记录 {v 最新浏览量, t 记录时间, at 发布时间, v0 首次见到的浏览量, t0 首次见到时间}
+  //
+  // 徽章上显示的数字口径与 BlueV 的「流速勋章」完全一致：
+  //   velocity = v ÷ 发布至今小时数，分母下限 1 分钟
+  // 两个插件并排开时同一条帖子必须显示同一个数字，所以这个口径不能自己改。
+  //
+  // 另外还算一个 live = (v - v0) ÷ 我看到它至今小时数，只反映「我在场这段时间」的增速，
+  // 新帖比 velocity 准。但它只出现在 title 里当参考，徽章上不显示 —— 显示了两个插件就对不上了。
+  function viewsStore() {
+    var a = acct();
+    if (!a) return null;
+    if (!a.views || typeof a.views !== "object") a.views = {};
+    return a.views;
+  }
+
+  function evictViews(store) {
+    var max = LIMITS.viewsMax || 400;
+    var keys = Object.keys(store);
+    if (keys.length <= max) return 0;
+    keys.sort(function (x, y) { return (store[x].t || 0) - (store[y].t || 0); });
+    var cut = keys.slice(0, keys.length - max);
+    for (var i = 0; i < cut.length; i++) delete store[cut[i]];
+    return cut.length;
+  }
+
+  function ingestViews(list) {
+    if (!CFG.viewsBadge || !DATA.me) return;
+    var store = viewsStore();
+    if (!store) return;
+    var now = Date.now();
+    var minGap = (Number(CFG.viewsRefreshMin) || 5) * 60000;
+    var changed = false;
+    for (var i = 0; i < (list || []).length; i++) {
+      var it = list[i];
+      var id = String((it && it.id) || "");
+      if (!id) continue;
+      var v = Number(it && it.v);
+      if (!isFinite(v) || v < 0) continue;
+      var at = it && it.at ? Date.parse(it.at) : 0;
+      if (at && !isFinite(at)) at = 0;
+      var old = store[id];
+      if (old) {
+        // 浏览量没变就不写：时间线来回滚会反复推同一批推文，
+        // 每条都落一次盘的话 storage 写入会被打爆。
+        if (old.v === v) { if (at && !old.at) { old.at = at; changed = true; } continue; }
+        if (now - (old.t || 0) < minGap) continue;
+        old.v = v; old.t = now;
+        if (at && !old.at) old.at = at;
+        changed = true;
+      } else {
+        store[id] = { v: v, t: now, at: at || 0, v0: v, t0: now };
+        changed = true;
+      }
+    }
+    if (!changed) return;
+    evictViews(store);
+    markDirty();
+  }
+
+  // ---------- 徽章外观与位置：对齐 BlueV 的「流速勋章」 ----------
+  // 下面这组函数（belongsToTweetCell / commonAncestor / isEngagementControl /
+  // findBadgePlacement / fmtVelocity / 三档 tier 阈值 / emoji / ageHours 下限）
+  // 全部按 BlueV v0.15.82 x-content.js 的实现照搬，为的是两个插件并排开时
+  // 徽章落在同一个位置、同一个配色、同一个图标，不会因为装了两个而错位或打架。
+  //
+  // 阈值和图标（照搬）：>=10000/h 🔥 viral，>=1000/h 🚀 rising，其余 🌱 steady。
+  // ageHours 下限 1/60 小时（1 分钟）—— 不是 10 分钟，跟 BlueV 保持一致，
+  // 否则同一条帖子两个插件会算出不同的数字。
+  var VEL_FLOOR_MS = 60000;      // 1 分钟，BlueV 用的是 Math.max(ageHours, 1/60)
+  var VEL_RETRY = [600, 2000, 5000];
+
+  function fmtVelocity(value) {
+    if (value >= 1000000) return (value / 1000000).toFixed(value >= 10000000 ? 0 : 1) + "M";
+    if (value >= 1000) return (value / 1000).toFixed(value >= 100000 ? 0 : 1) + "K";
+    return String(Math.round(value));
+  }
+
+  function fmtCount(n) {
+    n = Number(n) || 0;
+    if (n >= 10000) return (n / 10000).toFixed(1).replace(/\.0$/, "") + "万";
+    if (n >= 1000) return (n / 1000).toFixed(1).replace(/\.0$/, "") + "k";
+    return String(n);
+  }
+
+  // 元素是否属于这条推文本身。引用帖/嵌套帖里也有 User-Name 和「更多」按钮，
+  // 不排除掉的话徽章会挂到被引用的那条上去。
+  function belongsToTweetCell(node, art) {
+    if (!node || !art) return false;
+    var nearest = node.closest ? node.closest("article") : null;
+    if (art.matches && art.matches("article")) return nearest === art;
+    return !nearest;
+  }
+
+  function commonAncestor(a, b, boundary) {
+    if (!a || !b) return null;
+    var seen = [];
+    for (var n = a; n; n = n.parentElement) {
+      seen.push(n);
+      if (n === boundary) break;
+    }
+    for (var m = b; m; m = m.parentElement) {
+      if (seen.indexOf(m) >= 0) return m;
+      if (m === boundary) break;
+    }
+    return null;
+  }
+
+  // 底部那排「回复/转推/点赞/收藏/分享」也叫 role=group，必须排除，
+  // 否则徽章会掉到推文底部去。
+  function isEngagementControl(node, art) {
+    var group = node && node.closest ? node.closest('[role="group"]') : null;
+    if (!group || !belongsToTweetCell(group, art)) return false;
+    return !!group.querySelector(
+      '[data-testid="reply"],[data-testid="retweet"],[data-testid="like"],[data-testid="unlike"],' +
+      '[data-testid="bookmark"],[data-testid="removeBookmark"],[data-testid="share"]'
+    );
+  }
+
+  function qa(sel, art) {
+    var out = [];
+    try { out = Array.prototype.slice.call(art.querySelectorAll(sel)); } catch (e) { out = []; }
+    return out.filter(function (n) {
+      return belongsToTweetCell(n, art) && !isEngagementControl(n, art);
+    });
+  }
+
+  // 锚点优先级和 BlueV 一致：
+  //   1. 右上角同时有 Grok 和「更多」→ 找出它们共同的直接父格，挂在 Grok 前面
+  //   2. 只有「更多」（转推、部分账号/地区没有 Grok）→ 挂在「更多」所在那一格的左侧
+  //   3. 连「更多」都认不出 → 挂在昵称行末尾，并打上 fallback 标记等重试补挂
+  function findBadgePlacement(art) {
+    var groks = qa('[data-testid="grokAnalyzeButton"],button[aria-label*="Grok" i],[role="button"][aria-label*="Grok" i]', art);
+    var mores = qa('[data-testid="caret"],button[aria-label*="More" i],button[aria-label*="更多"],[role="button"][aria-label*="More" i],[role="button"][aria-label*="更多"]', art);
+
+    for (var mi = 0; mi < mores.length; mi++) {
+      for (var gi = 0; gi < groks.length; gi++) {
+        var container = commonAncestor(groks[gi], mores[mi], art);
+        while (container && container !== art) {
+          var grokItem = null, moreItem = null;
+          for (var ci = 0; ci < container.children.length; ci++) {
+            var c = container.children[ci];
+            if (!grokItem && (c === groks[gi] || c.contains(groks[gi]))) grokItem = c;
+            if (!moreItem && (c === mores[mi] || c.contains(mores[mi]))) moreItem = c;
+          }
+          if (grokItem && moreItem && grokItem !== moreItem) return { container: container, anchor: grokItem };
+          container = container.parentElement;
+        }
+      }
+    }
+
+    for (var m2 = 0; m2 < mores.length; m2++) {
+      var item = mores[m2];
+      while (item.parentElement && item.parentElement !== art && item.parentElement.children.length === 1) {
+        item = item.parentElement;
+      }
+      var c2 = item.parentElement;
+      if (c2 && c2 !== art && belongsToTweetCell(c2, art)) return { container: c2, anchor: item };
+    }
+
+    var names = Array.prototype.slice.call(art.querySelectorAll('[data-testid="User-Name"], [id$="-author"]'))
+      .filter(function (n) { return belongsToTweetCell(n, art); });
+    if (names.length && names[0].parentElement && names[0].parentElement !== art) {
+      return { container: names[0].parentElement, anchor: names[0].nextElementSibling, fallback: true };
+    }
+    return null;
+  }
+
+  // 数据到了但锚点还没渲染出来（Grok/更多 按钮有时晚一拍），按 0.6s/2s/5s 各重试一次。
+  // 挂在 article 的 dataset 上而不是用闭包计数：React 复用节点时次数会跟着节点走，
+  // 不会无限重试。
+  function scheduleVelRetry(art, id) {
+    var tries = Number(art.dataset.xrhVelTries || 0);
+    if (tries >= VEL_RETRY.length || art.dataset.xrhVelPending === "1") return;
+    art.dataset.xrhVelPending = "1";
+    setTimeout(function () {
+      art.dataset.xrhVelPending = "0";
+      art.dataset.xrhVelTries = String(tries + 1);
+      if (art.isConnected) viewsBadgeArticle(art);
+    }, VEL_RETRY[tries]);
+    void id;
+  }
+
+  // X 的虚拟列表会复用 DOM 节点，所以按 (id + 内容) 比对后原地更新，不能「有了就 return」。
+  function viewsBadgeArticle(art) {
+    if (!art) return;
+    var existing = Array.prototype.slice.call(art.querySelectorAll(".xrh-vph"))
+      .filter(function (n) { return belongsToTweetCell(n, art); });
+    var dropAll = function () { existing.forEach(function (n) { n.remove(); }); };
+
+    if (!CFG.viewsBadge) return dropAll();
+
+    // 复用 ownStatusId：它已经处理了「引用推文卡片里也有 /status/ 链接」这个坑，
+    // 会优先匹配作者自己 handle 的那条，比自己找第一个链接可靠。
+    var who = authorOf(art);
+    var id = ownStatusId(art, who);
+    if (!id) return dropAll();
+    if (CFG.viewsMineOnly && who && DATA.me && who !== DATA.me) return dropAll();
+
+    var store = viewsStore();
+    var rec = store && store[id];
+    if (!rec || !rec.at) {
+      // 没有浏览量或没有发布时间就算不出流速。清掉残留的旧徽章，别显示错数字。
+      dropAll();
+      if (rec) scheduleVelRetry(art, id);
+      return;
+    }
+
+    // 口径与 BlueV 一致：ageHours 下限 1 分钟，velocity = views / ageHours
+    var ageHours = Math.max((Date.now() - rec.at) / 3600000, VEL_FLOOR_MS / 3600000);
+    var velocity = rec.v / ageHours;
+    var tier = velocity >= 10000 ? "viral" : velocity >= 1000 ? "rising" : "steady";
+    var emoji = tier === "viral" ? "🔥" : tier === "rising" ? "🚀" : "🌱";
+    var label = emoji + " " + fmtVelocity(velocity) + "/h";
+
+    var place = findBadgePlacement(art);
+    if (!place) {
+      dropAll();
+      scheduleVelRetry(art, id);
+      return;
+    }
+
+    // 同一个容器里只留一个；React 重绘或换位置时可能残留多份
+    var badge = null;
+    for (var i = 0; i < existing.length; i++) {
+      if (!badge && existing[i].parentElement === place.container) badge = existing[i];
+    }
+    existing.forEach(function (n) { if (n !== badge) n.remove(); });
+
+    var key = id + "|" + label + "|" + tier;
+    if (badge && badge.dataset.k === key && !place.fallback) return;
+    if (!badge) {
+      badge = el("span", { cls: "xrh-vph", attrs: { "aria-label": "平均浏览流速" } });
+    }
+    // 顺序：流速勋章 → 我们的屏蔽类按钮（若有）→ Grok/更多
+    place.container.insertBefore(badge, place.anchor || null);
+    if (place.fallback) {
+      badge.dataset.fallback = "1";
+      scheduleVelRetry(art, id);
+    } else {
+      delete badge.dataset.fallback;
+    }
+    badge.dataset.tier = tier;
+    badge.dataset.k = key;
+    badge.textContent = label;
+    badge.title = "流速勋章：发布以来平均浏览流速 " + Math.round(velocity).toLocaleString() + "/小时" +
+      "\n总浏览 " + fmtCount(rec.v) +
+      "\n发布于 " + new Date(rec.at).toLocaleString() +
+      (rec.t0 ? "\n我在场期间的增速 " + fmtVelocity(Math.max(0, rec.v - (rec.v0 || 0)) /
+        (Math.max(Date.now() - rec.t0, VEL_FLOOR_MS) / 3600000)) + "/h" : "");
+  }
+
+  function viewsBadgesIn(root) {
+    if (!CFG.viewsBadge || !DATA.me) return;
+    matchAll(TWEET_SEL, root).forEach(viewsBadgeArticle);
+  }
+
+  function clearViewsBadges() {
+    $$(".xrh-vph").forEach(function (n) { n.remove(); });
+  }
+
   // ==================== 面板 UI（Shadow DOM，与 X 样式完全隔离） ====================
   var host = null, fab = null, panel = null, panelBody = null, tabState = "drafts";
   var panelOpen = false;
@@ -2722,8 +3159,12 @@
     ".fab .af{position:absolute;bottom:-3px;right:-3px;min-width:18px;height:18px;padding:0 3px;border-radius:9px;",
     "background:#0f1419;color:#71767b;font:800 10px/14px system-ui;text-align:center;border:2px solid #0f1419;",
     "cursor:pointer;pointer-events:auto}",
-    ".fab .af.on{background:#1d9bf0;color:#fff}",
-    ".fab .af:hover{filter:brightness(1.25)}",
+".fab .af.on{background:#1d9bf0;color:#fff}",
+".fab .af:hover{filter:brightness(1.25)}",
+".fab .fu{position:absolute;top:-6px;left:-8px;min-width:22px;height:22px;padding:0 5px;border-radius:11px;",
+"color:#fff;font:800 12px/18px system-ui,-apple-system,sans-serif;text-align:center;border:2px solid #0f1419;",
+"white-space:nowrap;cursor:pointer;pointer-events:auto;z-index:1}",
+".fab .fu:hover{filter:brightness(1.2)}",
     ".panel{position:fixed;width:372px;max-height:min(74vh,620px);display:flex;flex-direction:column;",
     "background:#16181c;border:1px solid #2f3336;border-radius:14px;overflow:hidden;pointer-events:auto;",
     "box-shadow:0 12px 40px rgba(0,0,0,.6);font:13px/1.5 system-ui,-apple-system,'Segoe UI',sans-serif;color:#e7e9ea}",
@@ -2962,7 +3403,13 @@
   }
 
   function version() {
-    try { return chrome.runtime.getManifest().version; } catch (e) { return "2.0.0"; }
+    try {
+      // 扩展重载后旧页面的内容脚本还在，但 chrome.runtime 已失效。
+      // 这里不要回落成假版本号（以前是 "2.0.0"），直接标出来 —— 否则报告标题
+      // 会显示一个看不出问题的版本号，排查全跑偏。
+      if (!chrome.runtime || !chrome.runtime.id) return "失效·请刷新页面";
+      return chrome.runtime.getManifest().version;
+    } catch (e) { return "失效·请刷新页面"; }
   }
 
   function togglePanel(force) {
@@ -3592,6 +4039,16 @@
       panelBody.appendChild(line("作者", ctx.author ? "@" + ctx.author : "（没认出来）", !ctx.author));
       panelBody.appendChild(line("正文长度", ctx.src ? ctx.src.length + " 字" : "0（无文字）", !ctx.src));
       panelBody.appendChild(line("配图", (ctx.images || []).length + " 张"));
+      // DOM 结构一栏：出「无正文」时先看这里 —— article 为 0 说明整页没有推文节点，
+      // tweetText 为 0 说明文字在别的容器里，cell 为 0 说明 X 连虚拟列表都换掉了。
+      var nArt = $$(TWEET_SEL).length;
+      var nTxt = $$('[data-testid="tweetText"]').length;
+      panelBody.appendChild(line("页面结构",
+        "article " + nArt +
+        " · 主栏 " + ($('[data-testid="primaryColumn"]') ? "有" : "无") +
+        " · tweetText " + nTxt +
+        " · cell " + $$('[data-testid="cellInnerDiv"]').length,
+        !nArt && !nTxt));
       var th = collectThread();
       panelBody.appendChild(line("评论区已加载", th ? th.total + " 条" : "0 条"));
       panelBody.appendChild(line("本次作为仿写样本带给模型", th ? th.replies.length + " 条" : "0 条"));
@@ -3679,7 +4136,11 @@
         cls: "b pri", text: "复制诊断报告",
         on: { click: function () { copyText(report).then(function (ok) { toast(ok ? "诊断报告已复制" : "复制失败", ok ? "ok" : "err"); }); } }
       }),
-      el("button", { cls: "b", text: "重新扫描", on: { click: function () { lastScan = scanNow(); renderPanel(); toast("已重新扫描", "ok"); } } })
+      el("button", { cls: "b", text: "重新扫描", on: { click: function () { lastScan = scanNow(); renderPanel(); toast("已重新扫描", "ok"); } } }),
+    el("button", {
+      cls: "b", text: "复制页面结构", title: "复制主栏的 DOM 骨架（标签/类名/testid/文本），用来适配 X 改版",
+      on: { click: function () { copyText(dumpPageStructure()).then(function (ok) { toast(ok ? "页面结构已复制" : "复制失败", ok ? "ok" : "err"); }); } }
+    })
     ]));
   }
 
@@ -3710,6 +4171,105 @@
       " data-text=" + (ed.getAttribute("data-text") || "-");
   }
 
+  // 页面结构快照：X 改版后 testid 全失效时，用这个看清主栏的真实 DOM 结构。
+  // 只输出骨架（标签 / 类名 / testid / role / aria-label / 直接文本前 28 字），
+  // 不读任何输入框的值，不含 token 或凭据。
+  function dumpPageStructure() {
+    // 有可见弹窗时优先导弹窗（发帖框 / 安排表 都是 dialog），没有才导主栏
+    var dlgs = $$('[role="dialog"]').filter(function (d) { try { return d.getClientRects().length > 0; } catch (e) { return false; } });
+    var dlg = dlgs.length ? dlgs[dlgs.length - 1] : null;
+    var root = dlg || $('[data-testid="primaryColumn"]') || $('main') || $('[role="main"]') || document.body;
+    var out = [], count = 0, MAXN = 420, CHAR_CAP = 13000;
+    var SKIP = { SCRIPT: 1, STYLE: 1, NOSCRIPT: 1, LINK: 1, META: 1, svg: 1, path: 1 };
+    var walk = function (el, depth) {
+      if (count >= MAXN || !el || el.nodeType !== 1) return;
+      if (SKIP[el.tagName] || SKIP[el.tagName.toLowerCase()]) return;
+      count++;
+      var pad = ""; for (var i = 0; i < depth; i++) pad += " ";
+      var line = pad + "<" + el.tagName.toLowerCase();
+      if (el.id) line += "#" + el.id;
+      var cls = el.getAttribute && el.getAttribute("class");
+      if (cls) line += "." + cls.split(/\s+/).slice(0, 3).join(".");
+      var tid = el.getAttribute && el.getAttribute("data-testid");
+      if (tid) line += " [" + tid + "]";
+      var role = el.getAttribute && el.getAttribute("role");
+      if (role) line += " role=" + role;
+      var aria = el.getAttribute && el.getAttribute("aria-label");
+      if (aria) line += " aria=" + String(aria).slice(0, 24).replace(/"/g, "'");
+      if (el.getAttribute && el.getAttribute("lang")) line += " lang";
+      // 只取直接文本节点，避免每个祖先都重复一遍子孙的文本
+      var own = "";
+      if (el.childNodes) for (var k = 0; k < el.childNodes.length; k++) {
+        if (el.childNodes[k].nodeType === 3) own += el.childNodes[k].nodeValue || "";
+      }
+      own = own.replace(/\s+/g, " ").trim();
+      if (own) line += ' "' + own.slice(0, 28) + '"';
+      // 日历格（role=gridcell）整个子树折叠成一行：只留里面的日期按钮 aria-label，
+      // 否则 35 个格子会把节点预算吃光，时间选择和确认按钮就导不出来了。
+      if (el.getAttribute && el.getAttribute("role") === "gridcell") {
+        var gbtn = el.querySelector && el.querySelector("button[aria-label]");
+        if (gbtn) line += " → " + String(gbtn.getAttribute("aria-label") || "").slice(0, 28);
+        out.push(line);
+        count += 3;   // 占位，防止 400 个格子撑爆预算
+        return;
+      }
+      out.push(line);
+      if (count >= MAXN) return;
+      var kids = el.children || [];
+      for (var j = 0; j < kids.length; j++) walk(kids[j], depth + 1);
+    };
+    walk(root, 0);
+    var txt = out.join("\n");
+    if (txt.length > CHAR_CAP) txt = txt.slice(0, CHAR_CAP) + "\n…（截断）";
+    return "页面结构 v" + version() + " " + location.pathname + "\n" +
+      "root=" + (dlg ? "dialog" : (root === document.body ? "body" : ((root.getAttribute && root.getAttribute("data-testid")) || root.tagName))) +
+      " 节点=" + count + "\n" + txt;
+  }
+
+  // 每小时曝光诊断：逐条列出前 4 个 article 的「id / 作者 / views 记录 / 锚点 / 徽章」。
+  // 徽章不显示时看这行：rec=无 → 数据没采到（接口或时序）；锚点=无 → 位置找不到。
+  function viewsDiagText() {
+    var out = [];
+    out.push("  viewsBadge = " + (CFG.viewsBadge !== false) + "  DATA.me = " + (DATA.me || "(空)"));
+    var store = null;
+    try { store = viewsStore(); } catch (e) {}
+    out.push("  本账号 views 记录 = " + (store ? Object.keys(store).length : "（无账号）"));
+    var arts = [];
+    try { arts = matchAll(TWEET_SEL, document.body).slice(0, 4); } catch (e) {}
+    for (var i = 0; i < arts.length; i++) {
+      var art = arts[i], who = "", id = "", recTxt = "无", plTxt = "失败";
+      try { who = authorOf(art); } catch (e) {}
+      try { id = ownStatusId(art, who); } catch (e) {}
+      if (store && id && store[id]) {
+        var r = store[id];
+        recTxt = "有 v=" + r.v + " at=" + (r.at ? new Date(r.at).toISOString().slice(0, 16) : "空");
+      }
+      try {
+        var pl = findBadgePlacement(art);
+        plTxt = pl ? (pl.fallback ? "fallback" : "ok") : "无";
+      } catch (e) {}
+      var hasBadge = false;
+      try { hasBadge = !!art.querySelector(".xrh-vph"); } catch (e) {}
+      // 徽章在 DOM 里但看不见时，看这行：尺寸是不是 0、坐标在哪、塞进了哪个父节点
+      var bInfo = hasBadge ? "有" : "无";
+      if (hasBadge) {
+        try {
+          var bEl = art.querySelector(".xrh-vph");
+          var rc = bEl.getBoundingClientRect();
+          var pe = bEl.parentElement;
+          var pcs = pe ? (pe.tagName.toLowerCase() + "." + String(pe.className || "").split(/\s+/).slice(0, 2).join(".")) : "-";
+          var cs = getComputedStyle(bEl);
+          bInfo = "有 " + Math.round(rc.width) + "x" + Math.round(rc.height) +
+            " @" + Math.round(rc.left) + "," + Math.round(rc.top) +
+            " display=" + cs.display + " vis=" + cs.visibility + " 父=" + pcs;
+        } catch (e) {}
+      }
+      out.push("  #" + (i + 1) + " id=" + (id || "?") + " who=" + (who || "?") +
+        " rec=" + recTxt + " 锚点=" + plTxt + " 徽章=" + bInfo);
+    }
+    return out.join("\n");
+  }
+
   function buildReport(r) {
     var ctx = currentTweetCtx();
     var th = ctx ? collectThread() : null;
@@ -3732,6 +4292,15 @@
       "  TA回你=" + r.addedThread + "(详情页)+" + ((r.addedConv || {}).inn || 0) + "(对话模块)+" + r.addedNotif + "(通知页)",
       "  对话模块 cell = " + ((r.convCells || {}).modules || 0) + " 个 / 含推文 " + ((r.convCells || {}).artsInModule || 0) +
       " 条 / 无 cell 包裹 " + ((r.convCells || {}).artsNoCell || 0) + " 条",
+      "  结构探针 = " + (function () {
+        var nLang = $$('div[lang]').length;
+        var nIframe = $$('iframe').length;
+        var nShadow = 0;
+        try { $$('*').forEach(function (e) { if (e.shadowRoot) nShadow++; }); } catch (e) {}
+        var bodyLen = (document.body.textContent || "").replace(/\s+/g, "").length;
+        return "div[lang]=" + nLang + " / iframe=" + nIframe +
+          " / shadowHost=" + nShadow + " / body文本=" + bodyLen + "字";
+      })(),
       "",
       "[手速]",
       (function () {
@@ -3745,6 +4314,27 @@
       "",
       "[X 接口数据]（最可靠来源，不依赖 DOM）",
       "  intercept.js 收到批次 = " + ((r.api || {}).msgs || 0),
+      "  接口探针 = " + (function () {
+        var g = apiDiag;
+        if (!g) return "(还没收到任何数据)";
+        return "见到 API 请求 " + g.seen + " 个 / 进解析 " + g.gql +
+          " / 预筛跳过 " + g.prefilter + " / 解析成功 " + g.parsed + " / 解析为空 " + g.empty +
+          (g.urls && g.urls.length ? "\n    最近 API 路径: " + g.urls.join(" , ") : "") +
+          (g.followish && g.followish.length ? "\n    关注相关 API: " + g.followish.join(" , ") : "") +
+          (g.parsedUrls && g.parsedUrls.length ? "\n    解析成功的路径: " + g.parsedUrls.join(" , ") : "") +
+          (g.skipSamples && g.skipSamples.length ? "\n    预筛跳过样本: " + g.skipSamples.map(function (s) {
+            return s.url + " keys=" + (s.keys || []).join(",") +
+              (s.dataKeys ? " data=" + s.dataKeys.join(",") : "") +
+              (s.head ? " head=" + String(s.head).slice(0, 200) : "");
+          }).join(" | ") : "") +
+          (g.tweetSample ? "\n    推文响应样本: data=" + (g.tweetSample.dataKeys || []).join(",") +
+            " | node=" + (g.tweetSample.nodeKeys || []).join(",") +
+            " | legacy=" + (g.tweetSample.legacyKeys || []).join(",") +
+            (g.tweetSample.views ? "\n      views=" + g.tweetSample.views : "") +
+            (g.tweetSample.counts ? "\n      counts=" + g.tweetSample.counts : "") +
+            (g.tweetSample.details ? "\n      details=" + g.tweetSample.details : "") +
+            "\n      " + String(g.tweetSample.snippet || "").slice(0, 600) : "");
+      })(),
       "  解析到回复推文 = " + ((r.api || {}).tweets || 0) + " 条",
       "  由此新增 你回TA = " + ((r.api || {}).out || 0) + " / TA回你 = " + ((r.api || {}).inn || 0),
       "  我的 userId = " + ((r.api || {}).myId || "(未识别)"),
@@ -3770,6 +4360,9 @@
       ctx ? ("  id = " + ctx.id + "\n  author = " + ctx.author + "\n  正文长度 = " + (ctx.src || "").length +
         "\n  配图 = " + (ctx.images || []).length + "\n  评论已加载 = " + (th ? th.total : 0) + "\n  将带给模型 = " + (th ? th.replies.length : 0)) : "  不在详情页",
       "",
+      "[每小时曝光]",
+      viewsDiagText(),
+      "",
       "[配置]",
       "  model = " + CFG.model + " / visionModel = " + (CFG.visionModel || DEF.visionModel),
       "  useVision = " + (CFG.useVision !== false) + "  useComments = " + CFG.useComments +
@@ -3783,6 +4376,9 @@
       "  选中 = " + (findEditor() ? describeEditor(findEditor()) : "没找到"),
       "  上次填入失败诊断 = " + (lastFillDiag || "(无)"),
       indent(r.editors || editorDiag()),
+      "",
+      "[发帖框排期]",
+      "  " + (typeof X.schedDiag === "function" ? X.schedDiag() : "(排期模块未加载)"),
       "",
       "[自动点赞]",
       "  开关 = " + (CFG.autoLike ? "开" : "关") + "  基准延迟 = " + (CFG.autoLikeDelay || 700) +
@@ -3827,10 +4423,10 @@
   // ==================== 关注页 ====================
   var PHASE_COLOR = { idle: "#71767b", going: "#1d9bf0", near: "#ffad1f", full: "#00ba7c", cooling: "#f4212e", ready: "#00ba7c" };
   var PHASE_TEXT = {
-    idle: "本轮还没开始关注",
+    idle: "最近 15 分钟还没关注（名额全空）",
     going: "可以继续关注",
-    near: "快到额度了，注意节奏",
-    full: "本轮额度用完，歇一会儿",
+    near: "快占满了，注意节奏",
+    full: "名额占满，等前面的关注陆续释放",
     cooling: "撞限冷却中，别再点了",
     ready: "等够了，可以再关注一批"
   };
@@ -3878,7 +4474,7 @@
 
     var now = Date.now();
     var set = followSettings();
-    var st = FS.compute(f.events, now, 0);
+    var st = FS.compute(f.events, now, 0, (Number(set.roundSize) || 0) || 0);
     var ph = FS.phase(st, set);
     var color = PHASE_COLOR[ph.name] || "#1d9bf0";
 
@@ -3906,8 +4502,8 @@
     } else if (st.rest) {
       var rp = Math.min(100, Math.round(st.rest.elapsed / Math.max(1, st.rest.reset) * 100));
       panelBody.appendChild(el("div", { cls: "d" }, [
-        el("div", { cls: "txt", text: st.rest.rested ? "已经歇够，可以开新一轮" : "休息中，没撞限" }),
-        el("div", { cls: "hint", style: "margin-top:5px", text: "距上次成功关注 " + FS.formatDuration(st.rest.elapsed) + "，满 " + FS.formatDuration(st.rest.reset) + " 算新一轮" }),
+        el("div", { cls: "txt", text: st.rest.rested ? "歇够了：名额已全部释放" : "有 " + ph.done + " 个名额在冷却" }),
+        el("div", { cls: "hint", style: "margin-top:5px", text: "每个名额 15 分钟后自动释放（成功关注 1 个占 1 个，最多 " + ph.size + " 个）。距上次成功关注 " + FS.formatDuration(st.rest.elapsed) + "。" }),
         el("div", { cls: "pbar" }, [el("i", { style: "width:" + rp + "%;background:#1d9bf0" })])
       ]));
     }
@@ -4263,6 +4859,7 @@
     if (old) old.remove();
     if (n && !panelOpen) fab.appendChild(el("span", { cls: "dot", text: String(n) }));
     updateFabAutoFill();
+    updateFabFollow();
   }
 
   // ==================== 处理管线 ====================
@@ -4278,6 +4875,7 @@
     }
     injectAiButtons(root);
     badgesIn(root);
+    viewsBadgesIn(root);
     if (CFG.highlightFollow) markFollowCells(root);
     if (CFG.translateUI) translateIn(root);
   }
@@ -4359,9 +4957,13 @@
     if (!host) return;
     fab.style.display = CFG.showFab === false ? "none" : "";
     if (!CFG.showAiBtn) $$(".xrh-ai-btn").forEach(function (n) { n.remove(); });
+    // 发帖框里的串贴/排期按钮由 compose-schedule.js 自己管：
+    // 它监听 storage.onChanged 后自行挂载或摘除，这里不要插手。
     if (!CFG.trackInteractions) $$(".xrh-badge").forEach(function (n) { n.remove(); });
+    if (!CFG.viewsBadge) clearViewsBadges();
     if (!CFG.highlightFollow) $$(".xrh-tag").forEach(function (n) { n.remove(); });
     if (CFG.trackInteractions) { try { badgesIn(document.body); } catch (e) {} }
+    if (CFG.viewsBadge) { try { viewsBadgesIn(document.body); } catch (e) {} }
     // popup 里关掉总开关要立刻让注入层停手，不能等页面刷新
     pushFollowCtl();
     updateFollowBadge();
@@ -4375,6 +4977,7 @@
   function boot() {
     detectMe();
     mountUI();
+    updateFabFollow();
     patchHistory();
     bindApiBridge();     // 接收 intercept.js 从 X 自身接口响应里提取的回复关系
     pushFollowCtl();     // 告知注入层关注追踪是否已获同意（未同意则一个响应都不读）
@@ -4390,6 +4993,7 @@
       passiveScan(document.body);
       if (CFG.showAiBtn) injectAiButtons(document.body);
       badgesIn(document.body);
+      viewsBadgesIn(document.body);
       if (CFG.highlightFollow) markFollowCells(document.body);
       routeChanged();
       updateFabDot();

@@ -32,6 +32,34 @@
 .xrh-badge[data-state="out"]    { background: #2563eb !important; }
 .xrh-badge[data-state="in"]     { background: #d97706 !important; }
 
+/* ---------- 流速勋章（每小时曝光） ----------
+   样式逐条照搬 BlueV v0.15.82 的 .bluev-velocity-badge，包括三档配色：
+     steady（<1000/h）  绿字 #24733a / 浅绿底 #effaf1  🌱
+     rising（>=1000/h） 棕字 #9a5a00 / 浅黄底 #fff7e8  🚀
+     viral （>=10000/h）红字 #c52d2d / 浅红底 #fff0f0  🔥
+   只加 !important —— 挂在 X 自己的 DOM 里，不加会被它的样式覆盖。
+   位置和图标也在 content.js 里对齐了：右上角 Grok/更多 按钮那一格，排在 Grok 前面。 */
+.xrh-vph {
+  box-sizing: border-box !important;
+  display: inline-flex !important;
+  align-items: center !important;
+  gap: 4px !important;
+  min-width: max-content !important;
+  height: 23px !important;
+  margin: 0 !important;
+  padding: 0 6px !important;
+  border: 0 !important;
+  border-radius: 6px !important;
+  color: #24733a !important;
+  background: #effaf1 !important;
+  font: 700 16px/1.1 ui-monospace, SFMono-Regular, Consolas, monospace !important;
+  letter-spacing: -.02em !important;
+  pointer-events: auto !important;
+  cursor: default !important;
+}
+.xrh-vph[data-tier="rising"] { color: #9a5a00 !important; background: #fff7e8 !important; }
+.xrh-vph[data-tier="viral"]  { color: #c52d2d !important; background: #fff0f0 !important; }
+
 /* 「今天还没互动过」小点。用琥珀色 + 深色描边，
    在绿(mutual)/蓝(out)/橙(in) 三种徽章底色上都拉得开对比。 */
 .xrh-badge .xd {
@@ -116,3 +144,4 @@
 .xrh-ai-btn[data-busy="1"] { opacity: .45 !important; cursor: progress !important; }
 .xrh-ai-btn[data-err="1"]  { color: #f4212e !important; }
 .xrh-ai-btn[data-err="1"]:hover { background: rgba(244, 33, 46, .12) !important; }
+
