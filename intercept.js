@@ -114,12 +114,14 @@
     m = url.match(GQL_FOLLOW);
     if (m) return /^(CreateFriendship|Follow|FollowUser|FollowUsers|CreateFollow)$/.test(m[1]) ? "follow" : "unfollow";
     // 2026-12 改版后的 GraphQL 操作名可能是别的写法（如 /graphql/<queryId>/FollowUser）。
-    // 取路径最后一段当操作名；带 Query / List / Suggestions 结尾的是读接口，不算。
+    // 取路径最后一段当操作名，只认「动作型」名字；2.26.20 的「看到 follow 就当关注」太宽 ——
+    // 打开 Following / Followers 列表页时的读接口也带 follow，会被误记成关注事件，
+    // 这就是「没点关注数字却涨了」的原因。
     var op = String(url).split("?")[0].split("/").pop() || "";
-    if (!op || /(Query|List|Suggestions?|Recommendations?|Timeline|Feed|Cards?)$/i.test(op)) return null;
-    if (/unfollow|destroy/i.test(op)) return "unfollow";
-    if (/follow/i.test(op)) return "follow";
-    return null;
+    if (!op) return null;
+    var FOLLOW_OP = /^(?:(?:un)?follow(?:user|users|account|accounts)|(?:un)?follow|(?:create|destroy)(?:follow|friendship)s?)$/i;
+    if (!FOLLOW_OP.test(op)) return null;
+    return /^(unfollow|destroy)/i.test(op) ? "unfollow" : "follow";
   }
 
   function findScreenName(body) {

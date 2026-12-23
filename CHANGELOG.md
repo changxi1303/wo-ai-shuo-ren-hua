@@ -115,6 +115,70 @@ X 有时不给 `created_at`，这时算不出流速，徽章不显示（宁可�
 
 ---
 
+## 2.26.26
+
+### 自动填入适配新版 `<textarea>` 回复框（修「提示填入失败」）
+
+2026-12 改版后回复框是 `<textarea aria-label="发布你的回复">`（React 受控），
+不是 contenteditable —— 自动填入的 `findEditor()` 只找 contenteditable，找不到就直接报
+「没找到输入框 / 填入失败」。跟版本无关，是这个功能上次没跟着改。
+
+- `findEditor()`：补 textarea 路径（优先 `aria-label` 含 回复/Reply/发帖/Post/新鲜事 的，
+  再退任意可见 textarea）；activeElement 判定也认 textarea
+- `edText()` 帮助函数：textarea/input 取 `value`，其余取 `textContent`
+- `fillCompose()`：textarea 用原生 value setter + input/change 事件写入，再核对 `value`
+- `clearEditor()` / `caretToEnd()`：textarea 走 `value=""` / selectionStart/End
+- `composerSendButton()`：新版没有 testid，回退按按钮文字「回复 / 发帖 / Reply / Post」找发送键
+- `scheduleComposerCheck()`：复核时用 `edText` 比对
+
+验证：语法检查通过；重载后打开任意帖子（输入框有「发布你的回复」），生成后应能填入。
+
+---
+
+## 2.26.25
+
+### 新增「一键取关」（仅限「正在关注」列表页）+ 取关风控说明
+
+**功能**：打开 `x.com/<你的用户名>/following` → 面板「关注」页出现「一键取关（本页）」区块。
+
+- 统计当前页「正在关注 / Following」按钮个数；点「一键取关」先弹确认框，列出当前 24h 已取关数
+- 逐个点按钮 → 在菜单/弹窗里点「取消关注 / Unfollow」→ 等按钮状态变化判定成功，
+  每个之间随机等 2~5 秒
+- 运行中按钮变「停止」，点了立刻停
+- 风控：24h 内取关数到达高风险线（`churn.level === high`，即 ≥100 个/24h 或 72h 内快取关 ≥15 个）
+  直接拒绝；每次最多取到 24h 预算 50 个（`warnTotal`）；只在 following 列表页可用
+- 成功/失败都走现有的 `followEvt` 记账（取关事件会记进 24h 取关统计和 churn 统计）
+
+**官方 / 经验数值**（X 没公布「取关多少会封号」）：
+- X 公布的技术限制只有：关注 400/天、关注上限 5000 后按比例限制；没有公布取关数字
+- X 规则禁止 follow churn（关注后大量取关）与「短时间大量关注/取关，尤其自动化」，可导致限流/锁定/封号
+- 本扩展沿用 follow-counter 的分数线：72h 内快取关 ≥5 警告 / ≥15 高风险；24h 取关 ≥50 警告 / ≥100 高风险
+
+验证：语法检查 + followstats / ctx / ownstatusid 回归全过。
+
+---
+
+## 2.26.24
+
+### 修「没点关注却增加了关注数量」
+
+2.26.20 为了兼容新版操作名，把兜底规则写成「路径最后一段含 follow 就当关注」——
+太宽了：打开 Following / Followers 列表页时的读接口（操作名 `Following` / `Followers`）
+也带 follow，被误判成一次成功关注，数字凭空 +1。
+
+`classifyFollow` 的兜底改成按「动作型」操作名白名单：
+`Follow / Unfollow / FollowUser(s) / UnfollowUser(s) / FollowAccount(s) /
+CreateFollow / DestroyFollow / CreateFriendship / DestroyFriendship`（大小写不敏感），
+`Following` / `Followers` / `Follows` 等读接口一律不算。
+
+是否成功的判断不变：HTTP 2xx 且响应里没有 `errors`（`postFollowEvent` 的 `ok`）。
+只有 `ok` 为 true 的 follow 事件才会进计数。
+
+验证：24 项 URL 分类断言全过（新增 Following / Followers / Follows / createFollow /
+destroyFollow / FollowAccount 等 7 个样本）。
+
+---
+
 ## 2.26.23
 
 ### 关注计数改成 15 分钟滑动窗口（每关注一个占一个名额，15 分钟后释放）

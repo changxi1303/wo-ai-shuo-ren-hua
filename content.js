@@ -438,11 +438,21 @@
     // 优先用当前聚焦的编辑器：用户可能点的是某条嵌套回复的「回复」框，
     // 这时候不该去填页面顶部那个。
     var ae = document.activeElement;
-    if (ae && ae.matches && ae.matches('[contenteditable="true"], [role="textbox"]') && editorVisible(ae)) return ae;
+    if (ae && ae.matches && ae.matches('[contenteditable="true"], [role="textbox"], textarea') && editorVisible(ae)) return ae;
+    // 2026-12 改版：回复框是 <textarea aria-label="发布你的回复">，不再是 contenteditable
+    var tas = $$('textarea');
+    for (var ti = 0; ti < tas.length; ti++) {
+      var t = tas[ti];
+      if (!editorVisible(t)) continue;
+      var al = (t.getAttribute("aria-label") || "");
+      if (/回复|Reply|发帖|Post|新鲜事/i.test(al)) return t;
+    }
     for (var i = 0; i < EDITOR_SELS.length; i++) {
       var list = $$(EDITOR_SELS[i]);
       for (var j = 0; j < list.length; j++) if (editorVisible(list[j])) return list[j];
     }
+    // 最后退到任意可见 textarea
+    for (var tj = 0; tj < tas.length; tj++) if (editorVisible(tas[tj])) return tas[tj];
     return null;
   }
 
@@ -465,12 +475,25 @@
 
   function normTxt(s) { return String(s == null ? "" : s).replace(/[\u200b-\u200f\u2060\ufeff\s]/g, ""); }
 
+  // textarea 的内容在 value 里，不是在 textContent 里
+  function edText(ed) {
+    if (!ed) return "";
+    var tag = String(ed.tagName || "").toLowerCase();
+    if (tag === "textarea" || tag === "input") return String(ed.value || "");
+    return String(ed.textContent || ed.value || "");
+  }
+
   function editorHas(ed, text) {
     var want = normTxt(text);
-    return want.length > 0 && normTxt(ed.textContent || ed.value).indexOf(want) >= 0;
+    return want.length > 0 && normTxt(edText(ed)).indexOf(want) >= 0;
   }
 
   function caretToEnd(ed) {
+    var tag = String((ed && ed.tagName) || "").toLowerCase();
+    if (tag === "textarea" || tag === "input") {
+      try { ed.selectionStart = ed.selectionEnd = String(ed.value || "").length; } catch (e) {}
+      return;
+    }
     try {
       var sel = window.getSelection();
       var r = document.createRange();
@@ -505,6 +528,17 @@
   var lastFillDiag = "";
 
   function clearEditor(ed) {
+    var tag = String((ed && ed.tagName) || "").toLowerCase();
+    if (tag === "textarea" || tag === "input") {
+      try {
+        var desc = tag === "textarea"
+          ? Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")
+          : Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value");
+        if (desc && desc.set) desc.set.call(ed, ""); else ed.value = "";
+      } catch (e) { try { ed.value = ""; } catch (e2) {} }
+      try { ed.dispatchEvent(new Event("input", { bubbles: true })); } catch (e) {}
+      return;
+    }
     selectAllIn(ed);
     try { document.execCommand("delete", false, null); } catch (e) {}
     if (normTxt(ed.textContent).length) {
@@ -527,10 +561,16 @@
   // 幽灵文本的症状正是用户报的：看得见、退格删不掉、点发送是空的。
   function composerSendButton(ed) {
     var scope = ed.closest('[data-testid="tweetInlineReplyForm"], [data-testid="tweetBox"], [data-testid="composerAutosize"]');
-    if (!scope) scope = ed.parentElement;
+    if (!scope) scope = ed.closest("form") || ed.closest('[role="dialog"]') || ed.parentElement;
     while (scope && scope !== document.body) {
       var btn = scope.querySelector('[data-testid="tweetButtonInline"], [data-testid="tweetButton"]');
       if (btn) return btn;
+      // 2026-12 改版：按钮没有 testid，文字是「回复 / 发帖 / Reply / Post」
+      var list = scope.querySelectorAll("button");
+      for (var i = 0; i < list.length; i++) {
+        var t = (list[i].textContent || "").trim();
+        if (/^(回复|发帖|Reply|Post)$/.test(t)) return list[i];
+      }
       scope = scope.parentElement;
     }
     return null;
@@ -567,7 +607,7 @@
         if (!ed.isConnected) return;
         if (composerAcceptsText(ed) !== false) return;      // 已接收，或找不到按钮无法判定
         if (!isFinal) { setTimeout(function () { check(true); }, 1200); return; }
-        if (normTxt(ed.textContent) !== normTxt(text)) return;   // 用户已经改过，绝不能动
+        if (normTxt(edText(ed)) !== normTxt(text)) return;   // 用户已经改过，绝不能动
         clearEditor(ed);
         caretToEnd(ed);
         copyText(text).then(function (ok) {
@@ -588,6 +628,26 @@
     try { ed.focus(); } catch (e) {}
 
     var want = normTxt(text);
+    // 2026-12 改版：回复框是 <textarea>（React 受控）—— 走原生 value setter + input 事件
+    if (String(ed.tagName || "").toLowerCase() === "textarea") {
+      if (want && countOccurrences(normTxt(String(ed.value || "")), want) === 1) {
+        caretToEnd(ed);
+        return { ok: true, how: "already" };
+      }
+      clearEditor(ed);
+      try {
+        var tdesc = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value");
+        if (tdesc && tdesc.set) tdesc.set.call(ed, text); else ed.value = text;
+      } catch (e) { try { ed.value = text; } catch (e2) {} }
+      try { ed.dispatchEvent(new Event("input", { bubbles: true })); } catch (e) {}
+      try { ed.dispatchEvent(new Event("change", { bubbles: true })); } catch (e) {}
+      caretToEnd(ed);
+      if (editorHas(ed, text)) {
+        scheduleComposerCheck(ed, text);
+        return { ok: true, how: "value" };
+      }
+      return { ok: false, error: "X 的编辑器没接收自动填入（textarea）", diag: editorDiag(), text: text };
+    }
     // 已经就是目标内容了，直接收工。重复写入是「填了两遍」的头号来源。
     if (want && countOccurrences(normTxt(ed.textContent), want) === 1) {
       caretToEnd(ed);
@@ -2279,6 +2339,112 @@
       if (cell.querySelector(".xrh-tag")) marked++;
     });
     return total ? { kind: kind, total: total, marked: marked } : null;
+  }
+
+  // ==================== 一键取关（只在「正在关注」列表页） ====================
+  // 风险：X 规则禁止 follow churn（关注后大量取关）和「短时间大量关注/取关（尤其自动化）」，
+  // 可能被限流、锁定甚至封号。所以这里：
+  //   · 只在 /<me>/following 列表页操作，点的是页面自己的「正在关注」→「取消关注」
+  //   · 每个之间随机等 2~5 秒，不做机械连点
+  //   · 24h 取关量到高风险线（churn.level === high）直接拒绝；每次最多取到 24h 预算 50 个
+  var unfollowJob = null;
+
+  function ufSleep(ms) { return new Promise(function (r) { setTimeout(r, ms); }); }
+  function ufWaitFor(fn, ms) {
+    var end = Date.now() + ms;
+    var tick = function () {
+      var v = null;
+      try { v = fn(); } catch (e) {}
+      if (v) return Promise.resolve(v);
+      if (Date.now() > end) return Promise.resolve(null);
+      return ufSleep(120).then(tick);
+    };
+    return tick();
+  }
+
+  function followListButtons() {
+    var out = [];
+    var all = $$('button,[role="button"]');
+    for (var i = 0; i < all.length; i++) {
+      var b = all[i];
+      if (b.closest && b.closest("#xrh-root")) continue;
+      var t = (b.textContent || "").replace(/\s+/g, " ").trim();
+      if (/^(正在关注|Following)$/i.test(t)) out.push(b);
+    }
+    return out;
+  }
+
+  // 菜单项 / 弹窗确认按钮：文字就是「取消关注」或「Unfollow」
+  function findUnfollowMenuEl() {
+    var list = $$('[role="menuitem"], [role="dialog"] button, [role="menu"] button, [role="menu"] [role="button"]');
+    for (var i = 0; i < list.length; i++) {
+      var n = list[i];
+      if (!n.isConnected) continue;
+      var t = (n.textContent || "").replace(/\s+/g, " ").trim();
+      var al = (n.getAttribute && n.getAttribute("aria-label")) || "";
+      if (/^(取消关注|Unfollow)$/i.test(t) || /^(取消关注|Unfollow)\b/i.test(al)) return n;
+    }
+    return null;
+  }
+
+  function unfollowDone(btn) {
+    if (!btn || !btn.isConnected) return true;
+    var t = (btn.textContent || "").replace(/\s+/g, " ").trim();
+    return !/^(正在关注|Following)$/i.test(t);
+  }
+
+  function unfollowOne(btn) {
+    realClick(btn);
+    return ufSleep(450).then(function () {
+      var item = findUnfollowMenuEl();
+      if (item) { realClick(item); return ufSleep(500); }
+      return null;
+    }).then(function () {
+      // 有些界面弹二次确认框 / 或者第一次点开菜单后这里再点一次
+      var again = findUnfollowMenuEl();
+      if (again && !unfollowDone(btn)) { realClick(again); return ufSleep(500); }
+      return null;
+    }).then(function () {
+      return ufWaitFor(function () { return unfollowDone(btn); }, 4500);
+    }).then(function (ok) { return !!ok; });
+  }
+
+  function startUnfollowBatch() {
+    if (unfollowJob) return;
+    if (followPageKind() !== "following") { toast("请先打开「正在关注」列表页（x.com/你的用户名/following）", "err", 4000); return; }
+    var now = Date.now();
+    var ch = X.FSTATS.churn(F().events, now);
+    if (ch.level === "high") {
+      toast("24h 内取关 " + ch.unfollow24h + " 个（其中 72h 内快取关 " + ch.quick24h + " 个），已到高风险线，今天别再取了", "err", 6000);
+      return;
+    }
+    var btns = followListButtons().filter(function (b) { return !unfollowDone(b); });
+    if (!btns.length) { toast("当前页没找到「正在关注」按钮（还没加载出来？往下滚一下再点）", "err", 4000); return; }
+    var budget = Math.max(0, 50 - ch.unfollow24h);        // 24h 预算 50（churn warnTotal）
+    var limit = Math.min(btns.length, budget);
+    if (limit <= 0) { toast("24h 内取关已达 50 个上限，停手吧", "err", 4000); return; }
+    if (!confirm("将自动取关当前页 " + limit + " 个账号（每 2~5 秒一个）。\n\n" +
+      "X 规则禁止 follow churn / 短时间大量取关（尤其自动化），可能被限流或封号。\n" +
+      "24h 内已取关 " + ch.unfollow24h + " 个，其中 72 小时内快取关 " + ch.quick24h + " 个。\n\n继续？")) return;
+    unfollowJob = { stop: false, total: limit, done: 0, fail: 0 };
+    var idx = 0;
+    var step = function () {
+      if (!unfollowJob || unfollowJob.stop || idx >= limit || idx >= btns.length) return Promise.resolve();
+      var btn = btns[idx++];
+      if (!btn || !btn.isConnected || unfollowDone(btn)) return step();
+      return unfollowOne(btn).then(function (ok) {
+        if (unfollowJob) { if (ok) unfollowJob.done++; else unfollowJob.fail++; }
+        var delay = 2000 + Math.floor(Math.random() * 3001);
+        return ufSleep(delay).then(step);
+      });
+    };
+    toast("开始一键取关：共 " + limit + " 个，间隔 2~5 秒，面板里可停止", "ok", 4000);
+    step().then(function () {
+      var j = unfollowJob;
+      unfollowJob = null;
+      toast("一键取关结束：成功 " + (j ? j.done : 0) + " / 失败 " + (j ? j.fail : 0), "ok", 5000);
+      renderPanel();
+    });
   }
 
   // ==================== 界面汉化 ====================
@@ -4505,6 +4671,25 @@
         el("div", { cls: "txt", text: st.rest.rested ? "歇够了：名额已全部释放" : "有 " + ph.done + " 个名额在冷却" }),
         el("div", { cls: "hint", style: "margin-top:5px", text: "每个名额 15 分钟后自动释放（成功关注 1 个占 1 个，最多 " + ph.size + " 个）。距上次成功关注 " + FS.formatDuration(st.rest.elapsed) + "。" }),
         el("div", { cls: "pbar" }, [el("i", { style: "width:" + rp + "%;background:#1d9bf0" })])
+      ]));
+    }
+
+    // ---- 2b. 一键取关（只在「正在关注」列表页）----
+    if (followPageKind() === "following") {
+      var unfBtns = followListButtons();
+      var unfCh = FS.churn(f.events, now);
+      panelBody.appendChild(el("div", { cls: "sec" }, ["一键取关（本页）", el("span", { cls: "n", text: String(unfBtns.length) })]));
+      panelBody.appendChild(el("div", { cls: "d" }, [
+        el("div", { cls: "hint", style: "margin-top:0", text: "在当前「正在关注」列表页逐个点「取消关注」，每 2~5 秒一个。24h 内已取关 " + unfCh.unfollow24h + " 个（72h 内快取关 " + unfCh.quick24h + " 个）；24h 预算 50 个，到高风险线（100 个/15 快取关）会直接拒绝。" }),
+        el("div", { cls: "bar" }, [
+          el("button", {
+            cls: "b pri", text: unfollowJob ? ("停止（已 " + unfollowJob.done + "/" + unfollowJob.total + "）") : "一键取关",
+            on: { click: function () {
+              if (unfollowJob) { unfollowJob.stop = true; renderPanel(); return; }
+              startUnfollowBatch();
+            } }
+          })
+        ])
       ]));
     }
 
